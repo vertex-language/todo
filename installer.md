@@ -5,17 +5,18 @@ Plan for hosting and maintaining cross-platform (`Linux`, `macOS`, `Windows`) on
 
 ## Status (2026-12-13)
 
-Done for Linux and macOS; Windows waits on the MSVC linker work below.
+Done for Linux, macOS and Windows.
 
-- **Releases:** `vertex-language/vertex` [`.github/workflows/release.yml`](https://github.com/vertex-language/vertex/blob/main/.github/workflows/release.yml) builds on a `v*` tag (or by hand for an existing tag), smoke-tests each build, and publishes the archives with `SHA256SUMS.txt`. First release: [v0.1.0](https://github.com/vertex-language/vertex/releases/tag/v0.1.0). Linux, macOS (x86_64, aarch64).
-- **CI:** `.github/workflows/ci.yml` runs `./x test` on Linux and macOS and `.\x.ps1 build` on Windows for every push and pull request.
+- **Releases:** `vertex-language/vertex` [`.github/workflows/release.yml`](https://github.com/vertex-language/vertex/blob/main/.github/workflows/release.yml) builds on a `v*` tag (or by hand for an existing tag), smoke-tests each build, and publishes the archives with `SHA256SUMS.txt`. First release: [v0.1.0](https://github.com/vertex-language/vertex/releases/tag/v0.1.0), Linux and macOS. From [v0.1.1](https://github.com/vertex-language/vertex/releases/tag/v0.1.1), Windows too: Linux, macOS and Windows on x86_64 and aarch64 (Windows on ARM is built but optional).
+- **CI:** `.github/workflows/ci.yml` runs `./x test` on Linux and macOS and `.\x.ps1 test` on Windows for every push and pull request.
 - **Installers:** [`install.sh`](https://vertex-language.github.io/install.sh) and [`install.ps1`](https://vertex-language.github.io/install.ps1) on GitHub Pages, tested on every platform by [`test.yml`](https://github.com/vertex-language/vertex-language.github.io/blob/main/.github/workflows/test.yml) (on push and weekly).
 - **READMEs:** the install command is near the top of vertex, vertex-language and the module repos (url, tls, http, crypto, window, darwin, windows, sample).
 
 ### Left to do
 
-- [ ] **Windows linking:** `vsc` passes GCC-style arguments (`-o`) to MSVC `link.exe` (`compiler/vsc_codegen_ssa/src/back/link.rs`, `invoke_linker`), so programs don't link on Windows. It also runs `link.exe` from `PATH`, which needs a Developer PowerShell. Fix: an MSVC branch (`/OUT:`, `/LIBPATH:`, `.lib` names, CRT and system libraries) and finding `link.exe` and the SDK libraries through `vswhere`, as rustc does. The Windows release jobs are optional: once their smoke test passes, releases include Windows builds and `install.ps1` installs them (until then it points at WSL).
 - [ ] **musl:** the Linux builds need glibc 2.35+ (built on Ubuntu 22.04); `install.sh` refuses Alpine with a clear message. A `*-musl` build would cover it.
+
+Windows needs no Visual Studio: `vsc` links Windows programs itself (obsidian's COFF writer, against the system DLLs' export tables), so the planned MSVC `link.exe` support was never needed.
 
 Notes on what changed from the plan below: the installers take `VERTEX_HOME` (default `~/.vertex`, as `./x install`), not `VERTEX_INSTALL_DIR`, since the archive holds `bin/` and `lib/vsc/library`; they add `~/.vertex/bin` to the shell profile (opt out with `VERTEX_NO_MODIFY_PATH=1`) and build the standard library's metadata after installing.
 
@@ -94,5 +95,5 @@ Ensure every release in `vertex-language/vertex` publishes predictable archive n
 ## 6. Testing Checklist
 - [x] Test `install.sh` on Ubuntu/Debian (`x86_64`) and Alpine (`sh` without Bash).
 - [x] Test `install.sh` on macOS Apple Silicon (`aarch64`) to confirm no `Killed: 9` errors.
-- [ ] Test `install.ps1` on Windows PowerShell 5.1 and PowerShell 7+.
+- [x] Test `install.ps1` on Windows PowerShell 5.1 and PowerShell 7+.
 - [x] Intentionally tamper with a local test archive or checksum to confirm both scripts abort cleanly on a hash mismatch.
