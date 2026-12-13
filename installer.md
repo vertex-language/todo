@@ -10,7 +10,7 @@ Done for Linux and macOS; Windows waits on the MSVC linker work below.
 - **Releases:** `vertex-language/vertex` [`.github/workflows/release.yml`](https://github.com/vertex-language/vertex/blob/main/.github/workflows/release.yml) builds on a `v*` tag (or by hand for an existing tag), smoke-tests each build, and publishes the archives with `SHA256SUMS.txt`. First release: [v0.1.0](https://github.com/vertex-language/vertex/releases/tag/v0.1.0). Linux, macOS (x86_64, aarch64).
 - **CI:** `.github/workflows/ci.yml` runs `./x test` on Linux and macOS and `.\x.ps1 build` on Windows for every push and pull request.
 - **Installers:** [`install.sh`](https://vertex-language.github.io/install.sh) and [`install.ps1`](https://vertex-language.github.io/install.ps1) on GitHub Pages, tested on every platform by [`test.yml`](https://github.com/vertex-language/vertex-language.github.io/blob/main/.github/workflows/test.yml) (on push and weekly).
-- **READMEs:** the install command is near the top of vertex, vertex-language and the module repos (url, tls, http, crypto, window, objc, sample).
+- **READMEs:** the install command is near the top of vertex, vertex-language and the module repos (url, tls, http, crypto, window, darwin, windows, sample).
 
 ### Left to do
 
