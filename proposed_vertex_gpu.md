@@ -951,7 +951,7 @@ and inspected but not yet run.
 
 **Not done yet in phase 0:** see §14, which did the SIMD vectors.
 
-- **On the T4:** run the half-float kernels.
+- **On the T4:** run the half-float kernels (done; see §14).
 - **Known limits:** a `float16`/`bfloat16` literal is parsed to `f64` and
   then rounded, which can round twice for a literal with many digits that
   lands exactly on a halfway point; `i128 → float16` goes through `f64`
@@ -961,8 +961,7 @@ and inspected but not yet run.
 
 ## 14. As built: phase 0, third slice
 
-SIMD vectors (§3.5). Checked on this Mac (CPU, Metal, and PTX built and
-inspected); not run on the T4.
+SIMD vectors (§3.5). Checked on this Mac (CPU and Metal) and on the T4.
 
 **The plan, and why:** correct on every target first, fast where obsidian
 has the shape. §13 was wrong that `@repr(simd)` was already lowered to
@@ -1006,6 +1005,18 @@ register type a backend lacks.
   `uint32x4` and `float32x3` kernels on Metal and checks the values, and
   checks that the PTX build uses `v128` operations and a vector load.
 
+**On the T4** (vertex e9b46d6's `vsc`, `sm_75`, PTX 6.3; the half-float
+kernels from §13 and the vector kernels from this slice):
+
+- `ptxas` 13 assembles both modules for `sm_75`.
+- Loaded with `cuModuleLoadData` and run with `run_cuda.py`, every value
+  matches Metal's: `float16` math and `float16`/`bfloat16` subgroup sums
+  (`halves`, 64 threads), the saturating casts (`toInts`: `-2501` direct,
+  `-2502` through `float16`, infinity saturating to `int32.MAX`),
+  `float32x4` multiply-add and `reduceSum` (`axpy4`), and `float16x8`,
+  `uint32x4` and `float32x3` lanes (`mixed`; the `float32x3` buffer has a
+  16-byte stride). The `-sm80` `bfloat16` conversions can't run on a T4.
+
 **Not done yet in phase 0:**
 
 - **SIMD:** masks and lane-wise comparisons (`simdEq`, `select`),
@@ -1013,7 +1024,6 @@ register type a backend lacks.
   lane-wise math (`sqrt`, `abs`, `fma`), and casts between vector types.
   More native shapes as obsidian gets them (`v128` `fma`, `min`/`max`,
   bit ops; `v64` on CPUs).
-- **On the T4:** run the half-float and SIMD kernels.
 - **Known limits** from §13 stand.
 - `@groupSize`, `group var`, and the uniformity analysis are phase 3, as
   planned.
