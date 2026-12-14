@@ -588,15 +588,15 @@ inference, reachability and reflection moved into `crates/gpu`
 - **Stack slots passed to callees** stay `.local` pointers. This is valid if
   the local window is per-thread across frames. The `sum` GPU test checks it.
 
-**Not done yet.**
+**Not done yet** (as of milestone 1; §12 has the current list).
 
-- `i8`/`i16` atomics.
+- ~~`i8`/`i16` atomics.~~ Done in §12.
 - `.sys` scope.
-- `f64` math.
+- ~~`f64` math.~~ Done in §12.
 - `.ftz`.
 - More than one `ptr(group)` parameter.
-- `br_table` is a compare chain, not `brx.idx`.
-- `mem.copy` and `mem.fill` move single bytes.
+- ~~`br_table` is a compare chain, not `brx.idx`.~~ Dense tables use `brx.idx` (§12).
+- ~~`mem.copy` and `mem.fill` move single bytes.~~ 8 bytes at a time when aligned (§12).
 
 **Found on the way.**
 
@@ -643,3 +643,126 @@ The script installs `ptxas` from the `nvidia-cuda-nvcc-cu12` wheel if none is
 found, prints the device's SM, and runs the tests with
 `OBSIDIAN_REQUIRE_PTXAS=1 OBSIDIAN_REQUIRE_CUDA=1`, so nothing skips silently.
 `NVPTX_DUMP=dir` writes every module the tests produce.
+
+## 12. As built: milestone 2, run on a GPU
+
+Levels 3 and 4 have now run, on a GCP `n1-standard-2` with one **Tesla T4**
+(`sm_75`), Ubuntu 24.04, driver 595.112.07 (CUDA 13.2). Every test passes
+with **both** `ptxas` 12.9 and 13.5, with `OBSIDIAN_REQUIRE_PTXAS=1
+OBSIDIAN_REQUIRE_CUDA=1`: 28 tests, nothing skipped except as noted below.
+
+**Added.**
+
+- **`f16` and `bf16`.** They live in 16-bit registers and the `.param` ABI widens
+  them to `b32`.
+  - `neg`, `abs` and `copysign` are bit operations.
+  - `f16` `add`/`sub`/`mul`/`fma` are native `.rn.f16`.
+  - `bf16` `fma` goes through `f64`.
+  - Everything else is computed in `f32` and rounded once.
+  - `bf16` conversions are `cvt.rn.bf16.f32` from `sm_80`. Older SMs use an
+    integer round-to-nearest-even, and round-to-odd for `f64` → `bf16`, so the
+    double rounding is exact.
+  - Warp shuffles and broadcasts of halves widen the bits. Half reductions
+    and scans run in `f32`.
+- **Vectors (`v32`, `v64`, `v128`).** They are one, two or four `.b32` words
+  (`%rq`).
+  - Loads and stores use `ld.v4`/`v2`, words, halves or bytes, as the
+    alignment allows.
+  - `v64`/`v128` parameters and returns are `.align 8/16 .b8 x[8/16]`.
+  - Lane arithmetic, `f16x2` lanes, `bitselect` (`lop3`), `bitmask`, the
+    reductions, and `shuffle`/`swizzle` (`prmt`) are all covered.
+- **Inline PTX.**
+  - `asm`: every operand is a register of its type. `out` and `inout` define
+    the results in order. `const`, `sym` and `label` are substituted as text.
+    Explicit registers are errors, since PTX has none.
+  - `global_asm`: printed before the functions.
+- **`f64` math**, all nine ops, always precise (`.fast` changes nothing):
+  - `sin`/`cos`/`tan`: musl's kernels, and its three-step Cody–Waite reduction
+    below 2^20·π/2. Above that, Payne–Hanek: the significand times a 192-bit
+    window of a 1216-bit 2/π table, quadrant in bits 190–191 of the product.
+  - `exp`, `exp2`: fdlibm on a double-double argument, scaled by 2^k in two
+    steps so subnormal results round once.
+  - `log`, `log2`, and `pow`'s logarithm: 2·atanh(s) with s and s³ in
+    double-double.
+  - `pow`: exp(y·ln|x|) with the product in double-double, then C99's special
+    cases.
+  - On the T4, over 1610 inputs, the worst errors are 1 ulp for `exp`, `exp2`,
+    `sin`, `cos`, `tan` and `pow`, and 0 ulp for `log`, `log2` and `rsqrt`.
+- **`i8`/`i16` atomics.**
+  - `and`/`or`/`xor` are one 32-bit atomic on the containing word, with the
+    other bytes masked.
+  - The other operations, and `cas`, are a `cas` loop on that word. `cas`
+    fails without writing when the value differs.
+  - Plain atomic loads and stores of `i8`/`i16` are direct.
+- **`br_table`** with four or more cases spanning at most 4× their number (and
+  at most 1024) is `brx.idx` over `.branchtargets`. Others stay a compare
+  chain.
+- **`clmul`** is a shift-and-xor loop. **`cpu.spin_hint`** is
+  `nanosleep.u32 32` (PTX 6.3).
+- **Data holding addresses** (`reloc(...)`): tables of function pointers, and
+  pointers to other data.
+  - Emitted as `.u64` initializers, `name` or `generic(name)+addend`, after
+    what they point to.
+  - Functions reached only through such a table are now kept, and marked
+    address-taken (`obsidian-gpu`'s reachability follows relocations).
+- **`mem.copy`/`mem.fill`/`mem.move` loops** move 8 bytes at a time when both
+  addresses are 8-byte aligned, then finish by bytes. Backward `mem.move` is
+  still bytewise.
+
+**Found and fixed on the way.**
+
+- **`stack.alloc_dyn` alignment.** It was read from `aux16`, which is always 0,
+  so dynamic stack slots were 8-aligned whatever the IR asked for. It now uses
+  the instruction's alignment (at least 8). The test checks `align=64`.
+- **`run_cuda.py` crashed packing `3.4028235e38`** (`struct.pack('<f')`
+  overflows on the rounded value). It now packs through `ctypes.c_float`. It
+  also gained `i8`/`u8`/`i16`/`u16`/`f16`/`f64` buffers, `f16`/`f64` scalars,
+  and 2D/3D launches (`NxM`, `NxMxK`).
+- **CUDA 13's `ptxas` rejects `sm_70` and `sm_72`.** Level 3 skips those SMs
+  with a note when the `ptxas` in use does not know them. `cloud.sh` runs
+  everything twice:
+  - with `nvidia-cuda-nvcc-cu12` (12.9);
+  - with `nvidia-cuda-nvcc>=13` (13.5; `ptxas` is at `nvidia/cu13/bin/ptxas`
+    in the wheel).
+- **AIR's `08_transpose_tiled.obs` is not a transpose.** It writes
+  `out[gx*w + gy] = in[(y0 + lx)*w + x0 + ly]`, transposing the tile twice. The
+  shared-suite test checks what it computes. The Metal expectations should be
+  looked at.
+- **glibc is 8 and 14 ulp off** for `cos`/`tan` of 6381956970095103·2^797
+  (the double closest to a multiple of π/2). Obsidian's results match a
+  2400-bit reference, and the test pins that input to it.
+
+**Testing** (`crates/codegen/nvptx/src/tests/`, 28 tests). New since §11:
+
+- `gpu_air_golden_kernels`: AIR's ten golden kernels, unchanged, through
+  `ptxas` at `sm_75`/`80`/`90` and run on the GPU with the Metal results.
+- `gpu_halves` and `gpu_warp_halves`: every `f16`/`bf16` op against a host
+  RNE model; warp ops with 32 and 20 lanes.
+- `gpu_vectors`: 32 vector slots and a `v128` device call, against a
+  byte-exact model.
+- `gpu_extras`:
+  - inline PTX, including a call into `global_asm`;
+  - `clmul` at 8/32/64 bits;
+  - `brx.idx`;
+  - function-pointer tables and data pointers;
+  - `alloc_dyn` alignment;
+  - `i8`/`i16` atomics from 64 threads.
+- `gpu_math64`: 1610 inputs against glibc, with special and hard cases.
+- `gpu_bulk_memory`: aligned and unaligned copy and fill, and overlapping
+  moves both ways.
+
+**Still not done.** These are decisions rather than missing code:
+
+- **`.sys` scope.** It needs a memory-model answer for host-coherent memory.
+- **`.ftz`.** It needs a flag or attribute.
+- **More than one `ptr(group)` parameter.** It needs a layout rule for
+  splitting dynamic shared memory.
+- **Trap semantics.**
+
+These are errors today:
+
+- calls with two results;
+- `f16`/`bf16` and vector atomics;
+- thread-local data;
+- data holding the address of group memory.
+
