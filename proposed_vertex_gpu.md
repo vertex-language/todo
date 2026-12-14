@@ -50,11 +50,11 @@ two vendors. Most of this proposal is the frontend and the runtime.
 
 ## 2. Design rules
 
-1. **Portable by default, vendor by choice.** A `kernel func` that imports
-   only `gpu` runs on every backend. Vendor features live in
-   `gpu/nvidia`, `gpu/apple` and `gpu/amd`, which are available only under the
-   matching `@cfg`. This is obsidian's level 1 / level 2 split, seen from the
-   language.
+1. **Portable by default, backend-specific by choice.** A `kernel func` that
+   imports only `gpu` runs on every backend. Backend-specific hardware
+   features live in `gpu/cuda`, `gpu/metal`, `gpu/hip` and `gpu/vulkan`,
+   available only under the matching `@cfg`. This is obsidian's level 1 /
+   level 2 split, seen from the language.
 2. **The surface follows obsidian's meaning, not its spelling.** Every `core`
    GPU function maps to an obsidian `GpuOp`, `FMath` or atomic (or a short,
    fixed sequence of them, such as `globalId()`'s three), with the same
@@ -453,29 +453,33 @@ import "gpu"
 kernel func pack(a: &[uint32], b: &[uint32], packed: &mut [uint32]) {
     let i = gpu.index()
     if i >= packed.len() { return }
-    @cfg(gpu = "nvidia")
+    @cfg(gpu = "cuda")
     {
         var r: uint32 = 0
         asm("prmt.b32 {0}, {1}, {2}, 0x5410;", out(reg32) r, in(reg32) a[i], in(reg32) b[i])
         packed[i] = r
     }
-    @cfg(not(gpu = "nvidia"))
+    @cfg(not(gpu = "cuda"))
     {
         packed[i] = (a[i] & 0xffff) | (b[i] << 16)
     }
 }
 ```
 
-- **`@cfg(gpu = "nvidia" | "apple" | "amd" | "cpu")`** selects code per device
-  target. `@cfg(gpuArch = "sm_90")` selects a level, inside one build that
-  produces several device modules (§6). So a vendor path and a portable path
-  live in the same kernel, and each device module keeps only its own.
-- **`gpu/nvidia`, `gpu/apple`, `gpu/amd`** expose obsidian's vendor
-  intrinsics (level 2), imported under the same `@cfg`
-  (`@cfg(gpu = "nvidia") import nv from "gpu/nvidia"`): NVIDIA
-  `nv.mma<16, 8, 16>(…)`, `wgmma`, `tcgen05`, `cp.async` and TMA; Apple
-  `simdgroup_matrix` and Metal 4 tensor ops; AMD MFMA/WMMA and DPP. This is
-  Rust's `core::arch` pattern.
+- **`@cfg(gpu = "cuda" | "metal" | "hip" | "vulkan" | "cpu")`** selects code
+  per device backend, matching `gpu.Backend` and `VERTEX_GPU=…`.
+  `@cfg(gpuArch = "sm_90")` selects a level, inside one build that
+  produces several device modules (§6). So a backend-specific path and a
+  portable path live in the same kernel, and each device module keeps only
+  its own.
+- **`gpu/cuda`, `gpu/metal`, `gpu/hip`, `gpu/vulkan`** expose obsidian's
+  backend-specific intrinsics (level 2), imported under the same `@cfg`
+  (`@cfg(gpu = "cuda") import cuda from "gpu/cuda"`): CUDA/PTX
+  `cuda.mma<16, 8, 16>(…)`, `wgmma`, `tcgen05`, `cp.async` and TMA; Metal
+  `simdgroup_matrix` and Metal 4 tensor ops; HIP/AMDGPU MFMA/WMMA and DPP;
+  Vulkan cooperative matrices. This is Rust's `core::arch` pattern, named
+  after backends rather than company names so cross-vendor targets like
+  Vulkan fit cleanly alongside CUDA and Metal.
 - **Inline assembly.** `asm(...)` and `globalAsm(...)` already work: obsidian
   prints PTX `asm` with operands replaced (NVPTX §12).
 - **Promotion.** Matrix multiply-accumulate on a subgroup is the first
@@ -632,7 +636,7 @@ vertex run .
 | Linux, Windows | `nvptx64` (baseline `sm_75`, plus later `sm_90a`/`sm_100a` modules for kernels that use their arch-specific features) + CPU; `amdgpu` and `spirv` once obsidian has them |
 | Android | `spirv` + CPU |
 
-- **Choosing explicitly.** `vertex build --gpu=apple,nvidia,cpu`, or a `gpu`
+- **Choosing explicitly.** `vertex build --gpu=metal,cuda,cpu`, or a `gpu`
   line in `vs.mod`.
 - **PTX versions.** Plain PTX is forward compatible: `sm_75` PTX runs on every
   newer NVIDIA GPU through the driver's JIT. Arch-specific features (`wgmma`
@@ -698,7 +702,7 @@ The fallback makes "runs everywhere" true. It is also where debugging is easy:
 | Layer | What lives there | Why there |
 | --- | --- | --- |
 | **The language (vsc)** | `kernel func`, `group var`, `@groupSize`, `@cfg(gpu = …)`; `float16`, `bfloat16`, then `float8*`; SIMD vector types; the device check, uniformity analysis, host/device split, embedding and launch lowering | The type system has to know about it, or it can't be checked |
-| **`core` → `gpu` (device side)** | `gpu.index`, `globalId`… (§3.2), `barrier`, `subgroup.*`, `Scope`, fences, `gpu.Plain`, `gpu.Float`, `Dim3`; vendor intrinsics in `gpu/nvidia`, `gpu/apple`, `gpu/amd` behind `@cfg` | No allocation and no OS: usable inside kernels. Compiler intrinsics with no dependencies, like Rust's `core::arch` |
+| **`core` → `gpu` (device side)** | `gpu.index`, `globalId`… (§3.2), `barrier`, `subgroup.*`, `Scope`, fences, `gpu.Plain`, `gpu.Float`, `Dim3`; backend intrinsics in `gpu/cuda`, `gpu/metal`, `gpu/hip`, `gpu/vulkan` behind `@cfg` | No allocation and no OS: usable inside kernels. Compiler intrinsics with no dependencies, like Rust's `core::arch` |
 | **`std` → `gpu` (host side)** | `Device`, `Buffer`, `Queue`, `Event`, `Grid`, `launch`, `Error`; the Metal, CUDA, HIP and Vulkan loaders; the CPU fallback; the pipeline cache | What drivers implement. `vertex run` needs it for `kernel func` to work, and a language feature that only runs after installing a package is broken |
 | **Official packages** (bare names, own repos) | §8 | User-space work: algorithms, formats and opinions that change faster than std should |
 | **Community** (`@scope/name`) | Model zoos, game engines, domain libraries | Everything else |
@@ -746,7 +750,7 @@ Official modules, each its own repo, as `http`, `tls`, `url` and `window` are:
 | Package | Contents | Depends on |
 | --- | --- | --- |
 | `tensor` | `Tensor<T>` and dynamic `Tensor` (shape, strides, `DType`, device), views, broadcasting, element-wise kernels, reductions, DLPack interop; a lazy graph with fusion (`tensor.compile`) later. **The shared vocabulary** for everything below | std `gpu` |
-| `linalg` | GEMM, batched GEMM, attention, convolution. Portable kernels plus vendor paths (`gpu/nvidia` tensor cores, Apple `simdgroup_matrix`/Metal 4 tensor ops, AMD MFMA); `cuda` libraries as an optional backend | `tensor` |
+| `linalg` | GEMM, batched GEMM, attention, convolution. Portable kernels plus backend paths (`gpu/cuda` tensor cores, `gpu/metal` `simdgroup_matrix`/Metal 4 tensor ops, `gpu/hip` MFMA); `cuda` libraries as an optional backend | `tensor` |
 | `autodiff` | Reverse-mode gradients over `tensor` graphs first; compiler-level differentiation of kernels later (§9) | `tensor` |
 | `nn` | Layers, activations, normalization, optimizers, initialization, `safetensors` loading | `tensor`, `linalg`, `autodiff` |
 | `llm` | Tokenizers (BPE, SentencePiece), GGUF and safetensors loaders, quantized matmul (`float8`, int4, `float4e2m1`), KV cache, paged attention, sampling, an OpenAI-compatible server over `http` | `nn`, `linalg`, `http` |
@@ -781,8 +785,8 @@ Ordered from nearest to furthest:
    "PTX of tiles"), Triton, Mojo's `LayoutTensor` and Apple's Metal 4 tensor
    ops all move kernels from threads to tiles: a block loads tiles, does
    tile matmul, and the compiler picks tensor cores and memory movement.
-   Vertex should start this as a `tile` package over `gpu/nvidia` and
-   `gpu/apple`, then promote what proves itself into the language. A
+   Vertex should start this as a `tile` package over `gpu/cuda` and
+   `gpu/metal`, then promote what proves itself into the language. A
    `tile` type with compile-time power-of-two shapes fits Vertex's const
    generics.
 5. **Differentiable kernels.** `@differentiable kernel func` generates the
@@ -813,7 +817,7 @@ Ordered from nearest to furthest:
 | 2. NVIDIA | The CUDA backend over `dlopen("libcuda.so.1")`/`nvcuda.dll`; the CI box: a T4 VM running `vertex test` (as `cloud.sh` does for obsidian) | The same program runs unchanged on the T4 |
 | 3. The full model | `Buffer`, `Queue`, `Event`, async `launch`; `group var`, `@groupSize`; uniformity analysis; generic kernels; kernel errors as `Result`; `gpu.Plain` | §4.4 and §4.5 run on both GPUs, and a panic in a kernel returns `Err` |
 | 4. The CPU fallback | Region splitting at barriers, the thread pool, `--gpu-check` | `vertex test` passes on a machine with no GPU |
-| 5. Dropping down | `gpu/nvidia` (`mma`, `cp.async`), `gpu/apple` (`simdgroup_matrix`); `@cfg(gpu = …)` | A tensor-core GEMM beats the portable one on the T4 |
+| 5. Dropping down | `gpu/cuda` (`mma`, `cp.async`), `gpu/metal` (`simdgroup_matrix`); `@cfg(gpu = "cuda" | "metal" | …)` | A tensor-core GEMM beats the portable one on the T4 |
 | 6. Packages | `tensor`, then `linalg`, then `nn` and `llm`; `render` (which needs graphics stages in obsidian) | A small LLM runs from GGUF on Metal and CUDA |
 | 7. More backends | AMD (obsidian `amdgpu`), Vulkan (obsidian SPIR-V and a structurizer), WebGPU | — |
 
