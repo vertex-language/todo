@@ -1199,6 +1199,112 @@ compressed for now.
 - **The T4 as a CI box.** It runs `./x test` by hand, after the sources are
   synced and vsc is built there. Nothing runs it automatically yet.
 
+## 17. As built: phase 3, the full model
+
+Phase 3's "done when" holds on both the Apple M1 (Metal) and the NVIDIA T4
+(CUDA). §4.4's `groupSums` kernel, §4.5's generic `scale<T: gpu.Float>`,
+§4.6's kernel panics as `Err(gpu.Error.Panic { … })`, and §5's `Device`,
+`Buffer`, `Queue`, `Event`, `Grid`, and async `launch` all build and pass on
+both GPUs. The full `./x test` passes on both machines with
+`VERTEX_REQUIRE_GPU=1`.
+
+**Done:**
+
+- **Generic kernels and `gpu.Float` (§4.5).**
+  - `library/core/src/gpu/float.vs`: `gpu.Float` (`fromFloat32`,
+    `toFloat32`, arithmetic and comparison traits), implemented for
+    `float16`, `bfloat16`, `float32` and `float64`.
+  - `vsc_codegen_obsidian/src/device.rs` discovers monomorphized generic
+    kernel instances from host CGU items whose generic arguments name a
+    `GPU_KERNEL` `FnDef`, mangles each instance with its type args and an
+    8-hex hash (`scale__float16__h…`), and runs `device_check` per instance.
+  - `tests/gpu/generic.vs` runs `scale<float16>`, `scale<bfloat16>`,
+    `scale<float32>` and `mix<float16, float32>`.
+- **`group var` and `@groupSize(N)` (§4.4).**
+  - `group var name: T` parses as an uninitialized `&mut T` local and lowers
+    to `gpuGroupZero(gpuGroupAlloc())` (`library/core/src/gpu/group.vs`).
+    Each declaration in each kernel instance gets its own `space(group)`
+    global, zero-filled across the group and synchronized with a barrier on
+    entry.
+  - `@groupSize(N)` (power of two up to 1024) sets the kernel's
+    `max_threads` and passes through `KernelInfo.groupSize` to both
+    backends.
+  - `core/ptr` pointer arithmetic (`add`, `sub`, `offset`) now lowers via
+    `ptr_add_bytes` (`ptr.add`) instead of round-tripping through `uint`,
+    preserving Metal address spaces on group pointers.
+  - Obsidian AIR gained 64-bit `mul.ovf` and `mul.wide` lowering so debug
+    (`-O0`) overflow-checked `uint` math runs on Metal.
+  - `tests/gpu/group.vs` runs §4.4's `groupSums` and a two-`group var`
+    reversal kernel twice to verify zero-initialization across launches.
+- **Kernel errors as `Result` (§4.6).**
+  - Obsidian gained `TrapReason::ThreadExit`, which lowers to `exit;` (no
+    `trap;`) on NVPTX and `ret` on AIR so a failing thread exits cleanly
+    without poisoning CUDA's context or letting LLVM treat the panic block
+    as UB.
+  - In host+device builds (`device.rs`), every device function takes a
+    trailing device-memory pointer to a 20-byte per-launch error record
+    `[claimed, site, thread_x, thread_y, thread_z]`. Bounds checks, integer
+    division/remainder by zero, overflow, `Option.unwrap()`, `panic(...)`,
+    and `assert(...)` claim slot 0 with an atomic exchange, write the
+    1-based panic site ID and `globalId()`, and execute `trap thread_exit`.
+    Small helpers are inlined into kernels on `air64` so helper panics exit
+    the kernel even at `-O0`.
+  - The host binary embeds the packed `(location, message)` table in a
+    weak hidden symbol (`__vertex_gpu_panics`); both Metal and CUDA decode
+    it into `Err(gpu.Error.Panic { kernel, location, thread, message })`,
+    skipping `&mut` slice copy-back and leaving the GPU usable for
+    subsequent launches.
+  - `tests/gpu/panic.vs` verifies all five panic kinds, no copy-back on
+    failure, and normal launches succeeding afterward on both GPUs.
+- **Barrier and subgroup uniformity analysis (§4.4).**
+  - `vsc_monomorphize/src/uniformity.rs` computes post-dominators on MIR
+    CFGs and runs an interprocedural fixpoint over
+    `GroupUniform < SubgroupUniform < NonUniform`.
+  - Rejects `gpu.barrier()` under non-group-uniform control flow (thread-ID
+    branches, early returns, memory-dependent branches, subgroup-only
+    branches, tainted locals, or via helpers) and `subgroup.*` ops under
+    non-subgroup-uniform control flow, while accepting reconverged branches,
+    uniform loops (`for k in 0..n`), and subgroup-uniform subgroup ops.
+- **`gpu.Plain` (§4.3, §4.4).**
+  - `library/core/src/gpu/plain.vs` (`@lang("gpuPlain")`, supertrait `Copy`;
+    `gpu.Float` implies `Plain`) with built-in structural selection in
+    `vsc_trait_selection` for integers, floats, SIMD vectors, tuples,
+    arrays, and `Copy` structs of them (excluding `bool`, `char`, enums,
+    references, pointers, `NonZero*`, `Class`, `UnsafeCell`, and heap
+    types).
+  - Enforced on `group var`, `&mut` kernel buffer parameters, and
+    `gpu.Buffer<T>`.
+- **Host API: `Device`, `Buffer`, `Queue`, `Event`, `Grid`, async `launch`
+  (§5).**
+  - `core/gpu/grid.vs`: `Grid`, `IntoDim3`, `IntoGrid` (`uint`, `(w, h)`,
+    `(w, h, d)`, `Dim3`, `Grid.groups(count, size)`).
+  - `core/gpu/launch.vs`: `PackedArg`, `KernelArg<P>`, `LaunchArgs<Ps>`
+    (0..=8 parameters), `LaunchTarget`, `k.on(&device)` / `k.on(&queue)`,
+    and `@mustUse` `Launch` future (submits on first poll, waits in `drop`
+    if cancelled).
+  - `std/gpu/` (merged with `core/gpu` under `import "gpu"`): `Backend`,
+    `Feature`, `Limits`, `Device`, `gpu.devices()`, `Queue`, `Event`
+    (cross-queue `record`/`wait` and `elapsedSince`), `Buffer<T: Plain>`,
+    `BufferSlice`/`BufferSliceMut`, async `Download<T>`, and unified-memory
+    `asSlice()`/`asMutSlice()`.
+  - `std/rt/gpu/`: Metal and CUDA backends for devices, queues/streams,
+    events, zero-copy `Buffer` arguments, 1D/2D/3D grids, background
+    completion waiter waking async `Waker`s, and per-buffer pending-launch
+    tracking (sound even under `mem.forget`).
+  - `tests/gpu/device_async.vs` tests the complete §5 API on both GPUs.
+
+**Known gaps / left for later:**
+
+- A `float64` error on a generic kernel instance built for Metal still
+  spans the kernel definition rather than the host launch site.
+- Dynamic `group &mut [T]` kernel parameters (runtime-sized group memory)
+  and `LaunchArgs` beyond 8 parameters aren't added yet.
+- `device.upload` / `download` on discrete GPUs currently copy
+  synchronously when polled; async DMA transfer queues can be added later.
+- `Device` uses the default GPU on Metal (`MTLCreateSystemDefaultDevice`);
+  multi-GPU Metal enumeration (`MTLCopyAllDevices`) waits for multi-GPU
+  testing.
+
 ---
 
 ## Sources
