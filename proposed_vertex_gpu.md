@@ -846,8 +846,9 @@ ending the thread and returning `Err` (§4.6), and `sm_75` as the NVIDIA floor
 ## 12. As built: phase 0, first slice
 
 2026-12-13. Phase 0's "done when" holds: one `kernel func` source, using only
-`import "gpu"`, builds to a `.metallib` that runs on an M1 and to PTX for
-NVIDIA. vsc pins obsidian 95d15ba (the NVPTX work).
+`import "gpu"`, builds to a `.metallib` and to PTX, and both run with the
+same results on an M1 and on a T4. vsc pins obsidian 95d15ba (the NVPTX
+work).
 
 **Done:**
 
@@ -882,11 +883,21 @@ NVIDIA. vsc pins obsidian 95d15ba (the NVPTX work).
   are `shfl.sync`, and `-sm80` sets `.target sm_80`. obsidian's
   `run_metal.swift` gained `val:i64` for slice lengths.
 
-**Not done yet in phase 0:**
+**On the T4** (vertex 3b60b7e's `vsc`, the test's four kernels as
+`gpu_demo.ptx`, `sm_75`, PTX 6.3):
 
-- The PTX from vsc hasn't run on a GPU yet. The T4 VM is stopped, and
-  `ptxas` isn't on macOS. Next time the VM is up: `ptxas` plus `run_cuda.py`
-  on these kernels.
+- `ptxas` 12.9 and 13.5 both assemble it with no warnings.
+- Loaded with `cuModuleLoadData` (the driver compiles the PTX) and run with
+  `run_cuda.py`, every check passes: saxpy (one block, and 1024 threads in 4
+  blocks with n = 1000, so the tail is bounds-checked), `subgroup.sum` (64
+  threads, and 256 in 4 blocks), `exclusiveSum`, `shuffleXor`, and
+  `@cfg(gpu = "nvidia")`.
+- An out-of-bounds index traps: `CUDA_ERROR_LAUNCH_FAILED`, and the CUDA
+  context is lost. AIR turns the same trap into a quiet `ret`. §4.6 (a
+  per-launch error record, `Err` from the launch) should replace both before
+  the runtime ships.
+
+**Not done yet in phase 0:**
 - `float16`/`bfloat16` types and SIMD vector types.
 - The device check (§4.2). On a GPU target `Vec` and `string` don't resolve
   at all (no `alloc`), which is the right outcome but not §4.2's error
