@@ -561,7 +561,13 @@ let out: Vec<float32> = y.download().await?
 
 It contains devices, memory, queues, events, launch, timing, the kernel
 registry, the backends' loaders and the CPU fallback. It has no math library,
-no tensors and no graphics: those are §8's packages. Its size goal is that of
+no tensors and no graphics: those are §8's packages. A kernel doesn't need a
+math library for scalars: std's float methods work in kernels (`exp`, `ln`,
+`powf`, `sin`, `tanh`, `cbrt`, `hypot`, ...). On a GPU, vsc turns their C
+math calls into the GPU's own math (`vsc_codegen_obsidian::gpu_libm`). The
+exceptions are `mulAdd`, `asin`, `acos`, `atan` and `atan2`, which the device
+check rejects because obsidian has no scalar fused multiply-add or inverse
+trigonometry yet. Its size goal is that of
 `net`: a thin, stable wrapper over what drivers do.
 
 ---
