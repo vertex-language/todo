@@ -1028,6 +1028,91 @@ kernels from §13 and the vector kernels from this slice):
 - `@groupSize`, `group var`, and the uniformity analysis are phase 3, as
   planned.
 
+## 15. As built: phase 1, single source on Metal
+
+Phase 1's "done when" holds: §4.1's program, unchanged, runs with `vertex
+run .` on an Apple M1 (macOS 26) and prints `4`, after a launch of a
+million threads.
+
+**How it fits together:**
+
+- **The split after MIR (§6.1)** (`vsc_codegen_obsidian/src/device.rs`). A
+  program built for a CPU leaves its kernels out of the host module: they
+  are never roots, and a kernel named in host code isn't collected there.
+  Codegen then lowers the same MIR a second time, from the crate's kernels,
+  into an `air64` module (`CodegenCx::new_for_target`), runs the device
+  check against Metal's capabilities, and compiles a `.metallib`. The
+  host's layouts and Rust ABI serve both: on AArch64 and x86-64 the Rust
+  ABI has no arch-specific rules, and the GPU targets lay out everything a
+  kernel may use the same way.
+- **Panics on the device.** Device code stops at `core`'s panic entry points
+  (`TyCtxt::is_panic_entry`: the panic lang items and `core/panicking`):
+  the collector doesn't follow them, codegen makes the call a trap, and the
+  device check skips them. A host program has std's panic handler in the
+  crate, and its formatting would otherwise reach the GPU. A GPU-target
+  build now does the same, which fixed a bug from phase 0: a kernel calling
+  `unwrap` failed to load on Metal ("Failed to materializeAll") without
+  `-O`, because the panic's formatting code was compiled in, and the
+  `@trackCaller` location passed to `unwrap` is a constant holding a
+  pointer, which Metal can't link. Locations are now null on a GPU.
+- **`gpu.Kernel` (`core/gpu/launch.vs`).** A trait the compiler implements
+  for each `kernel func` item and nothing else (lang item `gpuKernel`), with
+  `type Args` the kernel's parameters as a tuple. So
+  `saxpy.launchBlocking(n, (2.0, &x, &mut y))` is an ordinary method call,
+  the tuple is checked against the parameters with the usual coercions
+  (`&Vec<float32>` to `&[float32]`), and a wrong tuple's error names the
+  parameter types. Its default `launchBlocking` builds a `KernelInfo` from
+  three intrinsics: `gpu_kernel_name<K>` (the entry point),
+  `gpu_kernel_params<K>` (for each parameter: how it's passed, its offset
+  in the host's argument tuple, its size) and `gpu_kernel_module_metal`
+  (the embedded `.metallib`). It then calls std through
+  `__vertex_gpu_launch`, the way `core` reaches the panic handler.
+- **The runtime (`std/rt/gpu`).** It loads `libobjc` and `Metal.framework`
+  with `dlopen` on the first launch and sends about twenty messages through
+  `objc_msgSend`, cast to each one's signature (§11, question 6: std's own
+  minimum, no dependency on `darwin`). It keeps the device, queue, library
+  and each kernel's pipeline for the life of the process. A launch copies
+  each slice and `&T` into a shared buffer, passes values with `setBytes`
+  (a slice takes two argument slots: its buffer, then its length), runs
+  `dispatchThreads` in groups of up to 256, waits, checks the command
+  buffer's status, and copies `&mut` parameters back.
+- **Errors:** `gpu.Error` is `NoDevice`, `Unsupported(why)`,
+  `Driver(step)` or `Failed`, and `gpu.Result<T>` its alias, so
+  `func main() -> gpu.Result<()>` works with `?`. Calling a kernel from
+  host code is a compile error that says to launch it.
+
+**Tests:**
+
+- `tests/link-macos/gpu-launch.vs` (built and run by the CLI tests on
+  macOS): §4.1 with a million threads; a struct parameter by value and 1,000
+  threads (a partial last group); a second launch using the cached
+  pipeline; `&T` and `&mut T`; a kernel calling `unwrap`; empty slices with
+  zero and four threads; `float32x4` and `float16` buffers. Output checked.
+- `kernels_in_host_programs_are_checked` (CLI): calling a kernel from host
+  code, a `float64` kernel in a Mac program, and a launch with the wrong
+  arguments are compile errors, with the expected messages.
+- `./x test` passes.
+
+**Not done yet, or different from the design:**
+
+- **One device module per crate, with every non-generic kernel**, not only
+  the launched ones. Generic kernels (instantiated from launch sites) are
+  phase 3. So a kernel Metal can't run (`float64`) is an error in a Mac
+  build even if it is never launched, not §11 question 3's "leave it out
+  with a warning".
+- **`@cfg(gpu = …)`** is evaluated once, for the host, so kernels in a host
+  program can't pick vendor code yet.
+- **Only a 1D `uint` thread count.** No `Grid`, no `on(&device)`, no
+  `Buffer`, no async `launch`: phase 3.
+- **A failed bounds check on Metal is a quiet return** (as §12 found), so a
+  launch still returns `Ok`. `Failed` only reports a command buffer error.
+  §4.6's per-launch error record is still needed.
+- **Driver messages** are the step that failed, not Metal's `NSError` text.
+- **No caching of device modules** by content hash (§6.1): the `.metallib`
+  is rebuilt with the program. It is small (3.4 KB for `saxpy`).
+- Launches from several threads take turns (one lock around the runtime).
+- `-Z run-mir` (the interpreter) can't launch kernels.
+
 ---
 
 ## Sources
