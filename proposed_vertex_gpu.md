@@ -843,6 +843,59 @@ ending the thread and returning `Err` (§4.6), and `sm_75` as the NVIDIA floor
 
 ---
 
+## 12. As built: phase 0, first slice
+
+2026-12-13. Phase 0's "done when" holds: one `kernel func` source, using only
+`import "gpu"`, builds to a `.metallib` that runs on an M1 and to PTX for
+NVIDIA. vsc pins obsidian 95d15ba (the NVPTX work).
+
+**Done:**
+
+- **`kernel func`** (`vsc_parse`): `kernel` is a keyword only right before
+  `func`, so `func kernel(kernel: uint32)` still works. The parser adds
+  `@kernel`, so everything after parsing is unchanged. A receiver, or a
+  `kernel func` inside `implement`/`trait`, is an error (UI test
+  `tests/ui/parser/kernel-func.vs`). The grammar reference and usage guide
+  document it.
+- **`nvptx64-nvidia-cuda`** (`vsc_target`, `vsc_session`, codegen):
+  `Arch::NvPtx64`, `BinaryFormat::Ptx`, written as `NAME.ptx`. The suffixes
+  `-smNN` and `-ptxX.Y` pick the GPU and PTX version; the default is `sm_75`.
+  `--emit asm` writes the same PTX.
+- **`core`'s `gpu` and `gpu/subgroup`** (`library/core/src/gpu`): §3.2's
+  names (`index`, `globalId`, `localId`, `groupId`, `groupSize`,
+  `gridGroups`, `gridSize` as `Dim3`; `localIndex`, `laneId`, `subgroupId`,
+  `subgroupSize`, `subgroups`, `barrier`) and §3.4's (`sum`, `min`, `max`,
+  `inclusiveSum`, `exclusiveSum`, `shuffle*`, `broadcast`, `broadcastFirst`,
+  `ballot`, `any`, `all`, `isFirst`, `barrier`). The subgroup operations take
+  a sealed `Lane`: `int32`, `uint32`, `float32`, the types obsidian's AIR and
+  PTX backends both accept. The reductions, scans, shuffles, votes and
+  `is_first` are new vsc intrinsics.
+- **A GPU target implies `@noStd`** (`vsc_expand`), so `vsc --target
+  nvptx64-nvidia-cuda kernels.vs` works on a plain file. Before, the command
+  line pulled in `std`, which doesn't build for a GPU (and panicked for
+  `air64`).
+- **`@cfg(gpu = "apple" | "nvidia")`**, from the target's vendor (§4.7).
+- **Tests** (`vsc_codegen_obsidian/src/tests/gpu.rs`): four kernels (saxpy
+  over slices, subgroup sums, prefix sum and butterfly shuffle, a
+  `@cfg(gpu)` choice) built for both targets. On Metal they run, and the
+  results are checked. For PTX: every entry is present, subgroup operations
+  are `shfl.sync`, and `-sm80` sets `.target sm_80`. obsidian's
+  `run_metal.swift` gained `val:i64` for slice lengths.
+
+**Not done yet in phase 0:**
+
+- The PTX from vsc hasn't run on a GPU yet. The T4 VM is stopped, and
+  `ptxas` isn't on macOS. Next time the VM is up: `ptxas` plus `run_cuda.py`
+  on these kernels.
+- `float16`/`bfloat16` types and SIMD vector types.
+- The device check (§4.2). On a GPU target `Vec` and `string` don't resolve
+  at all (no `alloc`), which is the right outcome but not §4.2's error
+  naming the call path. Recursion and `dyn` aren't checked per target yet.
+- `@groupSize`, `group var`, and the uniformity analysis are phase 3, as
+  planned.
+
+---
+
 ## Sources
 
 - NVIDIA CUDA Tile and cuTile Python: [developer.nvidia.com/cuda/tile](https://developer.nvidia.com/cuda/tile),
