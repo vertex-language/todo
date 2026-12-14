@@ -1083,8 +1083,8 @@ million threads.
 
 **Tests:**
 
-- `tests/link-macos/gpu-launch.vs` (built and run by the CLI tests on
-  macOS): §4.1 with a million threads; a struct parameter by value and 1,000
+- `tests/gpu/launch.vs` (at first `tests/link-macos/gpu-launch.vs`; built
+  and run by the CLI tests): §4.1 with a million threads; a struct parameter by value and 1,000
   threads (a partial last group); a second launch using the cached
   pipeline; `&T` and `&mut T`; a kernel calling `unwrap`; empty slices with
   zero and four threads; `float32x4` and `float16` buffers. Output checked.
@@ -1112,6 +1112,92 @@ million threads.
   is rebuilt with the program. It is small (3.4 KB for `saxpy`).
 - Launches from several threads take turns (one lock around the runtime).
 - `-Z run-mir` (the interpreter) can't launch kernels.
+
+## 16. As built: phase 2, NVIDIA
+
+Phase 2's "done when" holds. §4.1's program, unchanged (the same folder
+used on the M1), runs with `vertex run .` on the T4 and prints `4`. The
+T4 is Ubuntu 24.04 with only the NVIDIA driver installed, no CUDA toolkit.
+`tests/gpu/launch.vs` prints the same on the T4 as on the M1, at `-O0`
+with 4 codegen units and at `-O`.
+
+**How it fits together:**
+
+- **PTX beside the program.** On a Linux host, `device.rs` builds the
+  crate's kernels for `nvptx64` (`sm_75`, PTX 6.3; the driver JIT-compiles
+  it for newer GPUs) after the device check for `nvptx64`. It embeds the
+  result NUL-terminated (`gpu_kernel_module_cuda`, `KernelInfo.cuda`).
+- **One copy of each module.** Each device module is one weak, hidden,
+  read-only symbol, `__vertex_gpu_module_metal` or
+  `__vertex_gpu_module_cuda`, defined in every codegen unit that names it,
+  and the linker keeps one. Phase 1 gave each `launchBlocking` instance its
+  own copy. That made the runtime, which knows a module by its address,
+  reload the module whenever a different kernel launched.
+- **The runtime (`std/rt/gpu/cuda.vs`).** It loads `libcuda.so.1` with
+  `dlopen` and uses 14 driver calls: `cuInit`, `cuDeviceGet`,
+  `cuDevicePrimaryCtxRetain`, `cuCtxSetCurrent` (on each launch, since
+  launches may come from any thread), `cuModuleLoadData`,
+  `cuModuleGetFunction`, `cuFuncGetAttribute`, `cuMemAlloc`/`Free`,
+  `cuMemcpyHtoD`/`DtoH`, `cuLaunchKernel` and `cuCtxSynchronize`. Blocks
+  are up to 256 threads. Each parameter is passed as a pointer to its value:
+  - scalars point into the argument tuple;
+  - buffers and slices point to a device address;
+  - a slice's length comes next.
+- **Structs the Rust ABI passes by reference** are a new parameter kind,
+  `Indirect` (6). The kernel takes a pointer to a read-only copy of them:
+  `setBytes` on Metal (as before), device memory on CUDA.
+- **A failed kernel returns `Err(Failed)` on CUDA**, unlike Metal (§15):
+  - an out-of-bounds index traps, `cuCtxSynchronize` reports it, and the
+    launch returns the error;
+  - CUDA's kernel errors are "sticky", so the process can't use the GPU
+    again. Resetting the primary context doesn't clear it (tried on the
+    T4).
+  - Later launches return
+    `Driver("an earlier kernel failed, and CUDA can't use the GPU again in this process")`.
+- **Linux backend choice** is CUDA or `NoDevice`. Windows (`nvcuda.dll`)
+  has no backend yet and returns `NoDevice`.
+
+**Fixed along the way:**
+
+- **Obsidian's PTX backend:** device functions could return only one value,
+  so any kernel calling a function that returns a pair (`Option<int32>`,
+  a slice) failed to build, at every optimization level. Several results now
+  come back in one byte-array `.param`, as LLVM returns a struct. Each value
+  sits at its `.param` size's alignment (`ret_layout`), for direct, indirect
+  and tail calls. The lowering test checks the layouts, and
+  `gpu_two_results` runs on the T4.
+
+**Tests and the T4 run** (vertex with these changes, obsidian with the
+two-result fix, built from source on the VM):
+
+- Obsidian's NVPTX tests pass with ptxas 12.9 and 13.5, with ptxas and the
+  GPU required (30 tests).
+- New CLI test `gpu_programs`: it builds and runs `tests/gpu` on the
+  machine's GPU. Without a GPU it skips, unless `VERTEX_REQUIRE_GPU` is set.
+- `kernels_in_host_programs_are_checked` now also runs on Linux; its
+  `float64` case is macOS-only.
+- Both pass on the T4 with `VERTEX_REQUIRE_GPU=1`, and so does the whole
+  `./x test` (every suite) on the T4 and on the M1.
+- `-Z dump-device-modules` writes the device modules (obsidian IR, and
+  the `.metallib` or PTX) to the current folder.
+
+**Binary size (§11 question 7):**
+
+| Program | `.metallib` | PTX (gzipped) |
+| --- | --- | --- |
+| `saxpy` | 3.1 KB | 1.3 KB (0.5 KB) |
+| `tests/gpu/launch.vs`, five kernels | 17 KB | 13 KB (2.5 KB) |
+
+That's small next to a 150–210 KB executable, so modules aren't
+compressed for now.
+
+**Not done yet:**
+
+- **Windows** (`nvcuda.dll`) and choosing among several backends
+  (`VERTEX_GPU`, `gpu.devices()`). Both wait for a second backend on one OS.
+- **`sm_90a`/`sm_100a` modules** for arch-specific features (phase 5).
+- **The T4 as a CI box.** It runs `./x test` by hand, after the sources are
+  synced and vsc is built there. Nothing runs it automatically yet.
 
 ---
 
