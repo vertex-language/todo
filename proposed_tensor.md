@@ -261,8 +261,10 @@ public struct Layout {
   mistakes at compile time, but a reduction must return rank `D - 1`, which
   needs const-generic arithmetic. A `Tensor3<T>`-style wrapper over `Tensor<T>`
   can come later without changing the core type.
-- **`IntoShape`** accepts `[uint; N]`, `&[uint]` and `Shape`, so call sites
-  write `tensor.zeros<float32>([2, 3])`.
+- **Shapes are `&[uint]`**: `tensor.zeros<float32>(&[2, 3])`. A generic
+  `IntoShape` parameter would make it `zeros<float32, _>([2, 3])`, since
+  Vertex wants every generic argument once one is written (found in phase
+  T0). `shape.dims()` passes a `Shape`.
 - **Negative axes** count from the end (`-1` is the last), as in every
   framework. Axis arguments are `int` for that reason.
 
@@ -273,7 +275,7 @@ owned tensor (keeping ownership), a view (keeping the borrow) or a mutable
 view, and never copy:
 
 ```vertex
-let x = tensor.arange<float32>(0.0, 24.0, 1.0).reshape([2, 3, 4])
+let x = tensor.arange<float32>(0.0, 24.0, 1.0).reshape(&[2, 3, 4])
 let t = x.view().permute([2, 0, 1])          // borrows x; shape [4, 2, 3]
 let row = x.view().slice((1, .., 0..2))      // shape [3, 2]
 let y = x.transpose(-2, -1)                  // consumes x; shape [2, 4, 3], strided
@@ -345,7 +347,7 @@ import { Tensor } from "tensor"
 
 func main() -> tensor.Result<()> {
     let x: Tensor<float32> = tensor.from([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])   // [2, 3]
-    let w = tensor.ones<float32>([3, 2])
+    let w = tensor.ones<float32>(&[3, 2])
     let b = tensor.from([0.5, -0.5])
 
     let y = x.matmul(&w) + &b                                       // [2, 2], broadcasting b
@@ -369,9 +371,9 @@ phase T1 on; §13.)
 ### 5.2 Devices
 
 ```vertex
-let a = tensor.zeros<float32>([1024, 1024])                     // the default device
+let a = tensor.zeros<float32>(&[1024, 1024])                   // the default device
 let dev = gpu.devices().intoIter().find(func(d) { d.backend() == gpu.Backend.Cuda }).expect("no CUDA device")
-let b = tensor.on(&dev).randn<float16>([1024, 1024], 7)         // shape, seed
+let b = tensor.on(&dev).randn<float16>(&[1024, 1024], 7)       // shape, seed
 let c = a.to(&dev)                                              // copy across devices
 ```
 
@@ -814,7 +816,7 @@ tensor/
   README.md
   tensor.vs               Tensor, TensorView, TensorViewMut, AsView
   element.vs              Element, Numeric, Float, Integer, DType
-  shape.vs, layout.vs     Shape, Layout, IntoShape, IntoAxes, slicing specs
+  shape.vs, layout.vs     Shape, Layout, IntoAxes, slicing specs
   any.vs                  AnyTensor
   create.vs               zeros, ones, full, arange, linspace, eye, from, fromSlice
   ops/                    arith.vs, math.vs, compare.vs, reduce.vs, scan.vs,
@@ -846,7 +848,13 @@ JSON parser.
 | T3. Fusion | `map` / `zip` (ask 5); in-place `…Mut` variants; async loading (ask 6) | GPT-2's element-wise ops fuse, and its forward pass is measurably faster than T2 |
 | T4. Outward | DLPack (ask 10); `float8` types when the language has them; a static-rank wrapper if users want it; `tensor.compile` once `gpu/jit` exists | A `torch.Tensor` round-trips through Vertex without a copy |
 
-T0 needs nothing new from std or vsc and can start now. GPU §10's phase 6
+T0 is built (`vertex-language/tensor`; its tests pass on Metal and the
+CPU fallback, under `--gpu-check`, and its kernels build to PTX). It needed
+three vsc fixes, now in vsc: float math in kernels, associated types in the
+`gpu.Plain` check (`out: &mut [Op.Out]`), and operator impls with a primitive
+on the left (`2.0 * &x`). Still open from T0's row: `from(nestedArray)`,
+the async `toVec` / `item` (the `…Blocking` forms are built), and running
+the goldens on a CUDA GPU (the PTX builds; the T4 VM wasn't started). GPU §10's phase 6
 ("a small LLM runs from GGUF on Metal and CUDA") follows from T2 plus `linalg`,
 `nn` and `llm`.
 
