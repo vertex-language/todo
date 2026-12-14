@@ -1307,6 +1307,110 @@ both GPUs. The full `./x test` passes on both machines with
 
 ---
 
+## 18. As built: phase 4, the CPU fallback
+
+2026-12-14. Phase 4's "done when" holds: every GPU program and `vertex test`
+with GPU kernels runs and passes on the CPU fallback without a GPU, and
+`vertex run --gpu-check` / `vertex test --gpu-check` catch device-buffer and
+`group var` data races with zero false positives across the test suite.
+Verified with full `VERTEX_REQUIRE_GPU=1 ./x test` on both an Apple M1
+(Metal + CPU fallback + `--gpu-check`, all 6 `tests/gpu/*.vs`, tidy, 121 UI
+tests, 73 coretests) and an NVIDIA T4 Linux x86_64 VM (CUDA + CPU fallback +
+`--gpu-check`, all 6 `tests/gpu/*.vs`, tidy, 121 UI tests, 73 coretests).
+
+**Done:**
+
+- **Host CPU kernel codegen (`vsc_codegen_obsidian/src/cpu_kernel.rs`).**
+  - Every host binary containing `kernel func`s also builds a host-target
+    `*.gpu_cpu` obsidian module linked into the same executable, exporting
+    `__vertex_gpu_cpu_<sym>(frame: *mut u8, args: *const *const u8, resume_bb: i32) -> i32`
+    with non-kernel helpers emitted at internal linkage so they never
+    collide with host CGUs.
+  - `KernelInfo` (`library/core/src/gpu/launch.vs`) carries `cpuEntry`,
+    `cpuFrameSize`, and `cpuGroupBytes` via three new intrinsics
+    (`gpu_kernel_cpu_entry`, `gpu_kernel_cpu_frame_size`,
+    `gpu_kernel_cpu_group_bytes`).
+  - **Fast path (`cpuFrameSize == 0`):** kernels without `gpu.barrier()` or
+    `gpu/subgroup` operations run in a direct per-thread loop.
+  - **Region splitting / work-item loops (`cpuFrameSize > 0`):** kernels with
+    barriers or subgroup collectives place all MIR locals at aligned offsets
+    inside a per-thread frame (`frames[t * frameSize..]`, preserving local
+    pointers across yields), dispatch on `resume_bb` at entry, and yield at
+    every `gpu.barrier()` and `gpu/subgroup` call returning the next basic
+    block index (`-1` on return).
+  - `group var` allocations lower to `__vertex_gpu_cpu_group_mem(offset)`
+    backed by per-workgroup zeroed memory; `LangItem::GpuGroupZero` is a
+    pass-through on CPU; GPU queries lower to `__vertex_gpu_cpu_query(id)`;
+    `gpu_is_first` lowers to `lane_id == 0`; panics share the same packed
+    `__vertex_gpu_panics` site table and call `__vertex_gpu_cpu_panic(site)`.
+- **CPU runtime, thread pool, and multi-backend routing
+  (`library/std/src/rt/gpu/{cpu.vs,gpu.vs}`).**
+  - Persistent worker thread pool (`CPU_POOL`, 2–8 workers based on
+    `availableParallelism()`) runs workgroups in parallel with the calling
+    thread helping drain work.
+  - 32-lane subgroup collective evaluator (`CPU_SUBGROUP_SIZE = 32`,
+    matching Apple M1 and NVIDIA T4 and keeping `groupSums`'s
+    `partial: [float32; 64]` valid at `@groupSize(256)`) implements all 15
+    `gpu/subgroup` ops (`sum`, `min`, `max`, `inclusiveSum`, `exclusiveSum`,
+    `shuffle`, `shuffleXor`, `shuffleUp`, `shuffleDown`, `broadcast`,
+    `broadcastFirst`, `ballot`, `any`, `all`, `barrier`) across `int32`,
+    `uint32`, `float32`, `float16`, `bfloat16`, and `bool`. Mixed
+    subgroup-only branches followed by a workgroup `gpu.barrier()` hold
+    waiting threads at the workgroup barrier while active subgroups resolve.
+  - Kernel panics unwind only the failing GPU thread via `_setjmp`/`_longjmp`
+    (POSIX) without aborting the host process, claim the shared 20-byte
+    error record atomically, skip `&mut` staging copy-back, and return the
+    same `Err(gpu.Error.Panic { ... })` as Metal and CUDA.
+  - Multi-backend routing in `gpu.vs`:
+    - `VERTEX_GPU=cpu|metal|cuda|hip|vulkan` forces a backend.
+    - When unset, `Device.default()` and default launches pick the hardware
+      GPU (Metal on macOS/iOS, CUDA on Linux) and automatically fall back to
+      `Backend.Cpu` when no hardware GPU is present (or when a kernel has no
+      hardware blob).
+    - `gpu.devices()` includes `Backend.Cpu` alongside hardware devices;
+      CPU buffers, queues, events (`Instant`-based `elapsedSince`), and
+      unified-memory `asSlice()`/`asMutSlice()` all work via tagged handles.
+- **`--gpu-check` (`-Z gpu-check`, `vertex run --gpu-check`,
+  `vertex test --gpu-check`, `vertex build --gpu-check`).**
+  - Under `-Z gpu-check`, `cpu_kernel.rs` instruments every dereferenced
+    load and store (device buffers and `group var`s) with
+    `__vertex_gpu_check_read` / `__vertex_gpu_check_write`.
+  - `cpu.vs` maintains per-byte shadow memory (lock-free per-workgroup for
+    `group var`, mutex-guarded per-region for device buffers, tracking
+    writer/reader thread, workgroup, and barrier epoch) catching RAW, WAR,
+    and WAW data races both within a workgroup without `gpu.barrier()` and
+    across workgroups, plus runtime barrier and subgroup uniformity checks.
+  - `vertex` CLI builds `--gpu-check` artifacts in separate
+    `target/{debug,release}-gpu-check` directories and runs binaries with
+    `VERTEX_GPU=cpu` and `VERTEX_GPU_CHECK=1`.
+- **Tests.**
+  - `tests/gpu/cpu_fallback.vs` exercises all 14 value-producing subgroup
+    collectives, mixed subgroup-branch + workgroup barrier control flow,
+    16-workgroup parallel reduction, and explicit `Backend.Cpu` `Buffer` /
+    `Queue` / `Event` / async `launch` execution.
+  - `src/tools/vertex/tests/cli.rs`: `gpu_programs` (forces hardware GPU
+    when `VERTEX_REQUIRE_GPU=1`), `gpu_programs_on_cpu_fallback` (runs all
+    6 `tests/gpu/*.vs` with `VERTEX_GPU=cpu`), and `gpu_check_cli_and_tests`
+    (runs all 6 `tests/gpu/*.vs` under `-Z gpu-check`, verifies
+    `vertex run --gpu-check` catches device-buffer and `group var` races
+    while accepting synchronized kernels, and runs `vertex test` and
+    `vertex test --gpu-check` on a GPU module).
+
+**Known gaps / left for later:**
+
+- On Windows, `cpuSetjmp`/`cpuLongjmp` are currently stubs (`_setjmp` on
+  MSVC x86_64 takes a hidden frame pointer argument via `_setjmpex`); full
+  Windows kernel-panic recovery on CPU fallback can use SEH or `_setjmpex`
+  when Windows GPU testing is added.
+- Shadow-memory race checking currently instruments loads/stores inside the
+  kernel body itself (helpers reached by kernels are not yet instrumented)
+  and caps per-buffer shadow allocation at 32 MiB.
+- Async `launch` on CPU executes synchronously on first `poll` rather than
+  offloading to a separate host thread; `Launch` semantics (lazy start on
+  first poll, `Result` on completion) are preserved.
+
+---
+
 ## Sources
 
 - NVIDIA CUDA Tile and cuTile Python: [developer.nvidia.com/cuda/tile](https://developer.nvidia.com/cuda/tile),
