@@ -897,11 +897,71 @@ work).
   per-launch error record, `Err` from the launch) should replace both before
   the runtime ships.
 
+## 13. As built: phase 0, second slice
+
+2026-12-14. Half floats and the device check. Checked on this Mac (CPU and
+Metal); the T4 wasn't started for this slice, so the half-float PTX is built
+and inspected but not yet run.
+
+**Done:**
+
+- **The device check (§4.2)** (`vsc_monomorphize/src/device_check.rs`),
+  before codegen: it follows every call from each `kernel func`, and each
+  error names the path, `` `k` → `scaled` → `half` ``. Metal rejects
+  `float64`, recursion, `dyn` and `func`-value calls, and inline `asm`;
+  every GPU rejects C functions and thread-locals. Per-target caps come from
+  the target, so NVIDIA accepts what it has (`float64`, recursion, indirect
+  calls).
+- **`float16` and `bfloat16`** as primitive types, on every target (§3.5):
+  - **vsc:** the types, the literal suffixes `f16`/`bf16`, layout, kernel
+    arguments, constants, every `as` cast (`float16 ↔ bfloat16` through
+    `float32`, which holds both, since Metal can't convert between them
+    directly), and `%` (through `fmodf`, exact). The metadata codec and the
+    parser's type-name list know them.
+  - **Const eval:** a half value that rounds once after each operation
+    (exact: `f64` has more than twice the bits) and keeps NaN payloads the
+    way hardware conversions do. A test compares 19 operations at compile
+    time and run time over 18,275 operand pairs, bit for bit, and the
+    run-time results against an exact (rational) reference.
+  - **`core`:** `Clone`, `Default`, `Display`/`Debug`/`LowerExp`/`UpperExp`
+    (the shortest digits that read back, as Rust's `f16`: `0.1f16` prints
+    `0.1`; all 65,536 patterns of each format match an exact reference),
+    lossless `From` into `float32`/`float64` and from `bool`/`int8`/`uint8`,
+    and `num/half_impl.vs`: constants (`MAX`, `EPSILON`, …) and bit-level
+    methods (`toBits`, `isNan`, `classify`, `abs`, `copysign`, `min`, `max`,
+    `clamp`, `totalCmp`, …). Math (`sqrt`, `sin`, …) is left for later:
+    convert to `float32`.
+  - **`subgroup.Lane`** adds `float16` and `bfloat16`.
+  - **obsidian:** a new `opt::soft_half` pass does half math in software on
+    CPU targets (widen to `f32`, compute, round to nearest-even), and the
+    verifier accepts halves on CPUs. Its `f32 → f16` now keeps NaN payloads,
+    as F16C and AArch64 `fcvt` do. A JIT test checks every bit pattern of
+    both formats.
+- **Float → int casts no longer go through `float64`.** They clamp in
+  `float32` unless the source is `float64`, so `x as int32` in a kernel
+  builds for Metal (before, it failed: "Apple GPUs have no f64").
+- **Tests:** `half_floats_and_casts_run_on_the_gpu` runs `float16` math,
+  `float16`/`bfloat16` subgroup sums and saturating casts on Metal and
+  checks the results; for PTX it checks that `float16` is native (`.f16`),
+  that nothing uses `f64`, and that `-sm80` converts with `cvt.rn.bf16.f32`
+  (`sm_75` has no `bf16` instructions, so obsidian rounds with integer
+  code there). The UI test `tests/ui/core/half-floats.vs` covers printing,
+  constants, `%`, casts and the methods in the interpreter, and its output
+  matches the compiled program's.
+
 **Not done yet in phase 0:**
-- `float16`/`bfloat16` types and SIMD vector types.
-- The device check (§4.2). On a GPU target `Vec` and `string` don't resolve
-  at all (no `alloc`), which is the right outcome but not §4.2's error
-  naming the call path. Recursion and `dyn` aren't checked per target yet.
+
+- **SIMD vector types** (`float32x4`, …, as `Simd<T, N>`). `@repr(simd)`
+  layout and lowering to obsidian vectors exist, but no lane operations,
+  in codegen or const eval. Obsidian's CPU backends have `v128` but not
+  `v64`/`v32`, and `soft_half` leaves half-float lanes alone, so
+  `float16x2` and `float32x2` need a CPU plan (widen to `v128`, or split
+  into scalars).
+- **On the T4:** run the half-float kernels.
+- **Known limits:** a `float16`/`bfloat16` literal is parsed to `f64` and
+  then rounded, which can round twice for a literal with many digits that
+  lands exactly on a halfway point; `i128 → float16` goes through `f64`
+  the same way.
 - `@groupSize`, `group var`, and the uniformity analysis are phase 3, as
   planned.
 
