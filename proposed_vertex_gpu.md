@@ -1415,6 +1415,104 @@ tests, 73 coretests) and an NVIDIA T4 Linux x86_64 VM (CUDA + CPU fallback +
 
 ---
 
+## 19. As built: phase 5, dropping down
+
+2026-12-14. Phase 5's "done when" holds on both the NVIDIA T4 (CUDA tensor
+cores) and the Apple M1 (Metal `simdgroup_matrix_8x8`). One single-source
+Vertex program (`tests/gpu/gemm.vs`) dispatches via `@cfg(gpu = ...)` across
+CUDA tensor cores, Metal `simdgroup_matrix`, and the CPU fallback, matching
+the portable GEMM bit-for-bit (`maxDiff = 0`) while beating it by 3.76–5.88×
+on the T4 and 6.85–7.64× on the M1. Full `VERTEX_REQUIRE_GPU=1 ./x test`
+passes on both machines (all 7 `tests/gpu/*.vs` on hardware GPU, CPU
+fallback, and `--gpu-check`, tidy, 121 UI tests, 73 coretests, plus 117
+obsidian unit/integration tests including live Metal and T4 CUDA checks).
+
+**Done:**
+
+- **Obsidian backend matrix & async-copy intrinsics (`obsidian` `bf635b3`).**
+  - `nvptx.*` target intrinsics (`crates/ir/src/intrinsics/nvptx.rs`, IDs
+    `256..=270`): `mma.m16n8k8.f32.f16`, `mma.m16n8k8.f16.f16`,
+    `mma.m16n8k16.f32.f16`, `ldmatrix.x1`/`x2`/`x4` (with `trans` variants),
+    `cp.async.ca.16`, `cp.async.cg.16`, `cp.async.commit`,
+    `cp.async.wait_all`, `cp.async.wait0`, and `cp.async.wait1`.
+  - NVPTX lowering (`crates/codegen/nvptx`): new PTX feature gates
+    (`Feature::Mma` → PTX 6.5, `Feature::MmaSm80` / `Feature::CpAsync` →
+    PTX 7.0), SM checks (`sm_75` / `sm_80`), vector-register formatting
+    (`Rc::V2`/`Rc::V4` → `{%r0, %r1}` / `{%r0, %r1, %r2, %r3}`), automatic
+    generic-to-shared/global address-space conversion for `ldmatrix` and
+    `cp.async`, and PTX version bumping for inline `asm`.
+  - AIR lowering (`crates/codegen/air`, `crates/opt/src/mem2reg.rs`): added
+    `air.simdgroup_matrix_8x8.mma.f16.f32` (ID 18) and `Type::Handle`
+    support across `StackSlot`, `Load`, `Store`, `MemCopy`, and `mem2reg`
+    so `Matrix8x8F32`/`Matrix8x8F16` stay in AIR registers across loops.
+- **`@cfg(gpu = "cuda" | "metal" | "hip" | "vulkan" | "cpu")` and
+  `@cfg(gpuArch = ...)` (§4.7).**
+  - Backend-named `gpu` config (replacing the earlier company-name strings)
+    in both standalone GPU builds (`vsc_session/src/config.rs`, emitting
+    `gpu = "metal"|"cuda"` and `gpuArch = "apple7"|"sm_NN"`) and
+    single-source host+device builds.
+  - In single-source builds (`vsc_expand/src/config.rs`,
+    `vsc_ast_lowering/src/block.rs`), `@cfg(gpu = ...)` / `@cfg(gpuArch = ...)`
+    is evaluated against both the host's hardware GPU target and `cpu`:
+    statements false on both are stripped, statements true on both stay
+    unconditional, and hardware-only / CPU-only statements lower to
+    `if !gpuIsCpuBackend()` / `if gpuIsCpuBackend()`.
+  - `vsc_monomorphize` (`device_check.rs`, `collector.rs`, `uniformity.rs`)
+    and `vsc_codegen_obsidian` (`base.rs`, `cpu_kernel.rs`) fold those
+    backend branches per backend so hardware-only intrinsics never enter
+    CPU codegen, CPU-only code never enters GPU device checks or modules,
+    and `cuda.mma`, `cuda.ldmatrix`, and `metal.simdgroupMatrix` require
+    `SubgroupUniform` control flow.
+- **`core` drop-down packages.**
+  - `library/core/src/gpu/cuda/cuda.vs` (`import "gpu/cuda"`):
+    `packF16x2`, `mmaM16n8k8F32F16`, `mmaM16n8k8F16F16`,
+    `mmaM16n8k16F32F16`, `ldmatrixX1`/`X2`/`X4` (+ `Trans`), `cpAsyncCa16`,
+    `cpAsyncCg16`, `cpAsyncCommit`, `cpAsyncWaitAll`, `cpAsyncWait0`,
+    `cpAsyncWait1`.
+  - `library/core/src/gpu/metal/metal.vs` (`import "gpu/metal"`):
+    `Matrix8x8F32`, `Matrix8x8F16`, `zero8x8F32`/`F16`, `load8x8F32`/`F16`,
+    `mma8x8F32`/`F16`/`F16F32`, `store8x8F32`/`F16`.
+- **Codegen fixes along the way.**
+  - `vsc_codegen_obsidian/src/back/write.rs`: disabled whole-program LTO
+    internalization when a build contains multiple modules (such as
+    `*.gpu_cpu`), fixing `-O` builds pruning `__vertex_gpu_cpu_*` symbols.
+  - `vsc_codegen_obsidian/src/device.rs`: enabled `inline_small_functions` on
+    `NvPtx64` (matching `Air64`) and `OptLevel::Default` for `-O1+` GPU
+    modules, eliminating `.local` stack spills inside PTX inner loops.
+- **GEMM benchmark & tests (`tests/gpu/gemm.vs`, `cli.rs`).**
+  - `tests/gpu/gemm.vs` verifies `@cfg(gpu = ...)` dispatch (`whichBackend`),
+    compares `gemmFast` (`64×64` tiled using CUDA `ldmatrix` +
+    `mmaM16n8k8F32F16`, Metal `simdgroup_matrix_8x8` `f16×f16→f32`, or CPU
+    `4×4`/thread fallback) against `gemmPortable` (`16×16` tiled) and a CPU
+    reference, and includes an optional `VERTEX_GPU_BENCH=1` timing harness
+    using `gpu.Event.elapsedSince`.
+  - `src/tools/vertex/tests/cli.rs` adds `backend-mma-nonuniform` checking
+    that non-subgroup-uniform calls to `cuda.mma*` / `metal.mma8x8*` are
+    rejected before codegen.
+
+**GEMM benchmark numbers (exact match against portable, `maxDiff = 0`):**
+
+| Device / backend | Size (`M×N×K`) | Portable (`16×16` tiled) | Drop-down (`64×64` matrix ops) | Speedup |
+| --- | --- | --- | --- | --- |
+| NVIDIA T4 (`sm_75`, CUDA `ldmatrix` + `mma.m16n8k8`, `-C opt-level=1`) | `1024×1024×1024` | `6.83 ms` (`314.5 GFLOPS`) | `1.81 ms` (`1183.9 GFLOPS`) | **3.76×** |
+| NVIDIA T4 (`sm_75`, CUDA `ldmatrix` + `mma.m16n8k8`, `-C opt-level=1`) | `2048×2048×2048` | `46.14 ms` (`372.3 GFLOPS`) | `7.84 ms` (`2190.1 GFLOPS`) | **5.88×** |
+| Apple M1 (Metal `simdgroup_matrix_8x8`, `-O`) | `1024×1024×1024` | `13.32 ms` (`161.3 GFLOPS`) | `1.94 ms` (`1104.3 GFLOPS`) | **6.85×** |
+| Apple M1 (Metal `simdgroup_matrix_8x8`, `-O`) | `2048×2048×2048` | `103.05 ms` (`166.7 GFLOPS`) | `13.48 ms` (`1274.5 GFLOPS`) | **7.64×** |
+
+**Known gaps / left for later:**
+
+- `cp.async` and `mma.m16n8k16` require `sm_80+` (Ampere or newer); their PTX
+  emission and `ptxas` assembly are verified in obsidian's NVPTX tests, while
+  live execution waits for an `sm_80+` GPU (T4 is `sm_75`). Multi-arch fat
+  PTX embedding (`sm_75` + `sm_80`/`sm_90a` per host binary) is not yet built.
+- Pre-existing Linux x86_64 host `-O2` codegen bug (outside Phase 5): compiling
+  host binaries with `vsc -O` (`-O2`) on Linux x86_64 causes
+  `Buffer.downloadBlocking()` (returning `Result<Vec<T>, gpu.Error>`) to exit
+  early on both `tests/gpu/device_async.vs` and `tests/gpu/gemm.vs`. `-O0`
+  and `-C opt-level=1` on Linux x86_64 and `-O` on macOS arm64 work normally.
+
+---
+
 ## Sources
 
 - NVIDIA CUDA Tile and cuTile Python: [developer.nvidia.com/cuda/tile](https://developer.nvidia.com/cuda/tile),
