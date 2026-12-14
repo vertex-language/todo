@@ -949,19 +949,72 @@ and inspected but not yet run.
   constants, `%`, casts and the methods in the interpreter, and its output
   matches the compiled program's.
 
-**Not done yet in phase 0:**
+**Not done yet in phase 0:** see §14, which did the SIMD vectors.
 
-- **SIMD vector types** (`float32x4`, …, as `Simd<T, N>`). `@repr(simd)`
-  layout and lowering to obsidian vectors exist, but no lane operations,
-  in codegen or const eval. Obsidian's CPU backends have `v128` but not
-  `v64`/`v32`, and `soft_half` leaves half-float lanes alone, so
-  `float16x2` and `float32x2` need a CPU plan (widen to `v128`, or split
-  into scalars).
 - **On the T4:** run the half-float kernels.
 - **Known limits:** a `float16`/`bfloat16` literal is parsed to `f64` and
   then rounded, which can round twice for a literal with many digits that
   lands exactly on a halfway point; `i128 → float16` goes through `f64`
   the same way.
+- `@groupSize`, `group var`, and the uniformity analysis are phase 3, as
+  planned.
+
+## 14. As built: phase 0, third slice
+
+SIMD vectors (§3.5). Checked on this Mac (CPU, Metal, and PTX built and
+inspected); not run on the T4.
+
+**The plan, and why:** correct on every target first, fast where obsidian
+has the shape. §13 was wrong that `@repr(simd)` was already lowered to
+obsidian vectors: it was only a flag. A vector now stays in memory, laid
+out as its array with the vector's size and alignment, and its operations
+are intrinsics with a Vertex body as the fallback. That sidesteps the CPU
+question from §13 (`v64`/`v32` and half-float lanes): no shape ever needs a
+register type a backend lacks.
+
+**Done:**
+
+- **`core/simd`:** `Simd<T, const N: uint>` over `[T; N]`, for the sealed
+  `SimdElement` (every integer, `float16`, `bfloat16`, `float32`,
+  `float64`). `splat`, `fromArray`, `toArray`, `asArray`, `v[i]`, `LEN`;
+  `+ - * / %`, unary `-`, `& | ^ !` and the compound assignments, lane by
+  lane; `min`, `max`, `clamp`; `reduceSum`, `reduceProduct`, `reduceMin`,
+  `reduceMax`; `Copy`, `Clone`, `Default`, `PartialEq`, `Debug` (prints the
+  lanes). Integer lanes wrap, as Rust's do; integer `/` and `%` run the
+  Vertex body, so a zero lane panics as a scalar would. Float `min`/`max`
+  are IEEE `minNum`/`maxNum` (a NaN lane takes the other side).
+- **The names:** 60 aliases in the `core` and `std` preludes, `float32x4`
+  for `Simd<float32, 4>` and so on (2 to 64 lanes, and `x3` for 16- and
+  32-bit lanes). The parser treats a `<number type>x<lanes>` name as a type
+  in an expression's generic arguments, so `sizeOf<float32x3>()` parses.
+- **Layout** (`vsc_ty_utils`): lanes rounded up to a power of two, aligned
+  to the size, so `float32x3` is 16 bytes, aligned 16, as in Metal and WGSL.
+  Up to 64 lanes.
+- **Codegen** (`vsc_codegen_obsidian/src/simd.rs`): `+ - *` on a 16-byte
+  vector whose shape every obsidian backend has (`f32x4`, `i32x4`, `i16x8`,
+  `f64x2`, and `i64x2`/`i8x16` for `+ -`) are a `v128` load, one `v128`
+  operation and a store; everything else is unrolled lane by lane with the
+  scalar operations, so half lanes go through `soft_half` on CPUs like any
+  other half math. In PTX a `float32x4` load is one `ld.global.v4.b32`.
+- **Const eval:** the same intrinsics, lane by lane on the struct's array,
+  and `{:?}` prints the lanes.
+- **Tests:** the UI test `tests/ui/core/simd.vs` covers layout, every
+  operator on every element type (wrapping at each integer width, NaN
+  lanes, `-int32.MIN`), the reductions, indexing, compound assignment and a
+  `const`; the interpreter, an optimized build and a debug build print the
+  same thing. `simd_vectors_run_on_the_gpu` runs `float32x4`, `float16x8`,
+  `uint32x4` and `float32x3` kernels on Metal and checks the values, and
+  checks that the PTX build uses `v128` operations and a vector load.
+
+**Not done yet in phase 0:**
+
+- **SIMD:** masks and lane-wise comparisons (`simdEq`, `select`),
+  swizzles and shuffles, `float32x4` loads straight from a `&[float32]`,
+  lane-wise math (`sqrt`, `abs`, `fma`), and casts between vector types.
+  More native shapes as obsidian gets them (`v128` `fma`, `min`/`max`,
+  bit ops; `v64` on CPUs).
+- **On the T4:** run the half-float and SIMD kernels.
+- **Known limits** from §13 stand.
 - `@groupSize`, `group var`, and the uniformity analysis are phase 3, as
   planned.
 
