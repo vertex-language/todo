@@ -3,17 +3,31 @@
 Vertex takes Rust's answer to JSON whole: serde's design, with plain names and
 no `!` on macro calls. Where Vertex differs from Rust, Rust's answer wins.
 
-**Built:** [`serial`](https://github.com/vertex-language/serial) (the traits and
-the standard library's types) and
-[`json`](https://github.com/vertex-language/json) (everything that needs no
-macros or features), plus `macro` items in the compiler (token trees, calls
-without `!`, hygiene, the expansion loop; see `usage.md`'s "Macros") and
-`json.value({…})` on top of them. `hf`, `tensor` and `ollm` can use all of it
-now, with `json.Value` and hand-written impls.
+**Built:**
+- Compiler & tool: `macro` items, **procedural macros** (`type macro`, `@macro`,
+  `@attributeMacro`, `@deriveMacro`, `macros` package in `std` with
+  `line_break_before` on tokens and `ToTokens`, proc-macro bridge and loader,
+  `public import` / `internal import` re-exports including macro re-exports),
+  **features in `vs.mod`** (`feature`, `require … optional features nodefault`,
+  `--features`, `--all-features`, `--no-default-features`, `cfg(pred)`),
+  match-guard ref-within-guard semantics, higher-ranked `Fn` lifetime elision,
+  unsized DST struct tails (`Box<RawValue>`, `Box<Str>`, `Box<[T]>`), and `r#`
+  raw identifiers (`#name` is `#` + `Ident`).
+- Packages: [`quote`](https://github.com/vertex-language/quote),
+  [`syntax`](https://github.com/vertex-language/syntax) (`derive` + `full`),
+  [`indexmap`](https://github.com/vertex-language/indexmap),
+  [`serial`](https://github.com/vertex-language/serial) 1.0 (all std types,
+  `rc` feature, `serial_derive` with all `@serial(…)` attributes and all four
+  enum tagging forms, re-exported via `public import` behind `feature derive`),
+  and [`json`](https://github.com/vertex-language/json) 1.0 (all optional
+  features: `preserveOrder`, `rawValue`, `arbitraryPrecision`, `unboundedDepth`,
+  `floatRoundtrip`).
 
-**Left:** `@derive(Serialize, Deserialize)` and the optional features. They
-need procedural macros and features, which Vertex doesn't have yet. So most of
-what's left is compiler work.
+**Left:**
+- External test suites and benchmarks (JSONTestSuite, json-benchmark against
+  Rust, and CI comparison workflow).
+- Moving `hf`, `ollm` and `tensor` over to derived types (repos not yet cloned
+  on Desktop).
 
 ## 1. Order of work
 
@@ -156,10 +170,7 @@ Enums have serde's four forms:
 
 ## 6. Open questions
 
-1. **How does `serial` export its derive?** In Rust, `serde` re-exports
-   `serde_derive`'s macros, so one import brings the trait and the derive.
-   Vertex has no re-exports. `json` gets by with type aliases, but a macro
-   can't have one. Rust's answer is `pub use`.
+1. **How does `serial` export its derive?** Resolved (Rust's answer): `public import { Serialize, Deserialize } from "serial_derive"` re-exports macros alongside traits of the same name via crate metadata.
 2. **Should the built-in names stay reserved?** As prelude macros, `println` and
    the rest could be shadowed, as in Rust. Today they can't be redefined, and
 they run after the expansion loop rather than in it.
