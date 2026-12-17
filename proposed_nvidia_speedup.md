@@ -104,10 +104,10 @@ What changed:
 - *Handing the decode graph to the next session along with the KV cache.* It saves the next chat turn ~10 ms (its first two decode tokens become 2.8 ms replays instead of a 9.4 ms warm-up plus a 6.1 ms capture). But d=2048 decode measured 285 vs 304 tok/s in two A/B pairs, for no reason found. Worth re-testing on a quieter host (`/root/bench/turn` measures the turn).
 - *Exact BF16 tensor-core GEMM with 3 terms*, and `cuGraphExecUpdate`, both above.
 
-**Compiler bugs found (Vertex `vsc`):**
+**Compiler bugs found (Vertex `vsc`), both fixed in `vertex` and pushed:**
 
-1. **`let (_, b) = f()` never drops the `_` element.** Repro in `/root/bench/dropt`: the destructor of the ignored element never runs. In `qwen3.vs` this leaked one GPU buffer per forward pass, until the fix above.
-2. **Internal compiler error** when `cudaFreeBuffer` in `std/rt/gpu/cuda.vs` takes `cudaState()`'s lock and matches on `&mut *guard`: `core.marker.Sized belongs to a module that was parsed, not loaded from metadata` (`vsc_metadata/src/encoder.rs:71`), reported while building the dependency `crypto`. Going through the `CudaWaitFns` pools mutex instead avoids it.
+1. **Fields left in a partly moved tuple or struct were never dropped** (`4fe40eb`): the `_` in `let (_, b) = f()` or `(_, b) =>`, and `p.0` after `let b = p.1`. A field the body never named had no move path, so drop elaboration skipped it. In `qwen3.vs` this leaked one GPU buffer per forward pass. `gather_moves` now gives every field of a tuple or plain struct a move path once any of them has one. Three new MIR tests in `vsc_mir_transform` cover it, and `qwen3.vs` is back to `let (_, x)` (`llm` `3983e9d`).
+2. **The `core.marker.Sized … parsed, not loaded from metadata` panic** (`2351fce`) was a symptom of something else. When std didn't compile (here a call to `pthread_self()` missing `unsafe` in an experiment), building its metadata failed with the errors thrown away, `vsc` fell back to parsing std from source, and `./x install` still reported success. Writing a library's metadata then panicked. Now the compile stops with std's own errors, and the encoder reports a fatal error instead of panicking.
 
 Committed and pushed to `main` on 2026-12-17: `tensor` (+1197/−54), `nn` (+5), `llm` (+126/−21) and `vertex` (`std/rt/gpu`, +92/−41).
 
@@ -254,13 +254,12 @@ Estimated result at d=512: GEMV ~1.45 ms + attention ~0.25 ms + norms ~0.11 ms +
 
 Done and pushed: D1, D3, D2, P1, P2 (opt-in), R1, R3 for 1–4 tokens, step 1 of P5.
 
-1. **Fix the two compiler bugs** (0.2): the `_` leak silently leaks GPU memory anywhere that pattern is used on a tensor.
-2. **R3 bucketed prompt graphs:** `forward` with positions and lengths read from a device state buffer, as `forwardDecodeIndirect` already does. Capture once per length bucket (8/16/32/64) and replay, padding the prompt to the bucket. Expected `pp8`–`pp64` ~12 → ~4–6 ms. This is the biggest remaining gap on this host.
-3. **P3 tensor-core GEMM quality**, then decide whether *Fast* should be the default for inference (as `llama.cpp` effectively does). *Fast* `pp256` is 19.5 ms against 11 ms.
-4. **P5 steps 2–3:** GQA tile sharing and wider shared-memory loads, then tensor cores.
-5. **D5–D8** decode fusions, to pull clearly ahead of `llama.cpp` at every depth. **P6** (`prefillStep` 512) once prefill is GEMM-efficient.
-6. **F1 (Q8_0 first)** and **F3**.
-7. **H1–H4** as the codebase grows to more architectures and models.
+1. **R3 bucketed prompt graphs:** `forward` with positions and lengths read from a device state buffer, as `forwardDecodeIndirect` already does. Capture once per length bucket (8/16/32/64) and replay, padding the prompt to the bucket. Expected `pp8`–`pp64` ~12 → ~4–6 ms. This is the biggest remaining gap on this host.
+2. **P3 tensor-core GEMM quality**, then decide whether *Fast* should be the default for inference (as `llama.cpp` effectively does). *Fast* `pp256` is 19.5 ms against 11 ms.
+3. **P5 steps 2–3:** GQA tile sharing and wider shared-memory loads, then tensor cores.
+4. **D5–D8** decode fusions, to pull clearly ahead of `llama.cpp` at every depth. **P6** (`prefillStep` 512) once prefill is GEMM-efficient.
+5. **F1 (Q8_0 first)** and **F3**.
+6. **H1–H4** as the codebase grows to more architectures and models.
 
 ---
 
