@@ -9,14 +9,15 @@ families, sampling, chat).
 
 **The short version:**
 
-- **A small transformer runs, and matches PyTorch.** Phases N0 and N1 are written
-  (§8). A real model, quantized weights and speed come next.
+- **Qwen3-0.6B runs, and matches PyTorch.** Phases N0 and N1 are written (§8).
+  On an M1 it writes 26 tokens per second on Metal. Quantized weights come next.
 - **`nn` contains no `kernel func`s.** Kernels live in `tensor`, as
   `proposed_llm.md` §9 recommends. `nn` is structs, shapes, loading and caches.
 - **One `Linear`, not `Linear` and `QLinear`.** A weight keeps the encoding its
   file has, so one model definition runs BF16 safetensors and Q4_K_M GGUF (§4.2).
-- **Launch cost decides decode speed.** A blocking launch costs 220–250 µs on an
-  M1. That alone caps a 36-layer model at about 6 tokens/s (§2.2).
+- **Launch cost decides decode speed.** Waiting for each launch held the 0.6B model
+  to 1.7 tokens/s. `tensor` no longer waits, and what's left is the cost of one
+  command buffer per launch (§2.2).
 
 Statements marked *measured* were run on 2026-12-17 on an Apple M1 with vertex
 0.2.0. Nothing here was run on CUDA or HIP.
@@ -42,14 +43,13 @@ below. They are no longer in this folder's working tree; read them from git with
 arithmetic, math, reductions over one axis or all, and a `matmul` that runs one
 thread per output element. It also has `cast`, `take`,
 `writeAt`, fallible allocation, buffer access, ops defined in other packages, and
-the kernels a dense transformer needs: `linear`, `rmsNorm`, `rope` and `sdpa`. Its 26
+the kernels a dense transformer needs: `linear`, `rmsNorm`, `rope` and `sdpa`. Its 33
 tests pass on Metal, on the CPU fallback and under `--gpu-check` (*measured*). It
 does not have:
 
 - views, `transpose`, `slice` or `concat`;
-- `softmax`, or a fast tiled `linear` for prompts;
-- quantized tensors;
-- a non-blocking launch: every op waits for the GPU.
+- `softmax`, or a tiled `sdpa` for long prompts;
+- quantized tensors.
 
 ---
 
@@ -71,8 +71,8 @@ does not have:
 
 | How it's launched | Cost per launch |
 | --- | --- |
-| `launchBlocking` (what `tensor` does today) | 220–250 µs |
-| 500 `launch` futures, all submitted, then waited for | 55 µs, of which 51 µs is host time |
+| `launchBlocking` (what `tensor` did at first) | 220–250 µs |
+| 500 `launch` futures, all submitted, then waited for (`tensor` now, at most 64 at a time) | 55 µs, of which 51 µs is host time |
 
 A Qwen3-style layer takes 19 launches when every step is already fused: norms 2,
 linears 7, QK-norms 2, RoPE 2, cache appends 2, attention 1, SwiGLU 1, residual
@@ -139,10 +139,10 @@ free `reshape`, so attention needs no `transpose` (§4.4).
 | 3 | **Written.** `cast<U>()`, `take(&ids)` over rows | `tensor` T1 | Loading, `Embedding` |
 | 4 | **Written.** `writeAt(&mut self, axis, start, &src)`: copy into part of a tensor | `tensor` T1 | `KvCache` |
 | 5 | `QTensor`: ggml blocks plus a row-major shape. Q8_0, Q4_0, Q4_K, Q6_K first (Q4_K_M files mix Q4_K and Q6_K), then Q5_K | `tensor` T3 | GGUF weights |
-| 6 | **Dense version written**, one thread per output, with no tiled path yet. `linear(x, &weight)` = `x @ Wᵀ`, with `W` stored `[out, in]`, dense or quantized; a matrix–vector path for one token and a tiled path for prefill | `tensor` T2, T3 | Every `Linear` |
+| 6 | **Dense version written**: a group per pair of outputs for one token, and 32 by 64 tiles with Metal's matrix instructions for prompts. CUDA and AMD have no tiles yet. `linear(x, &weight)` = `x @ Wᵀ`, with `W` stored `[out, in]`, dense or quantized; a matrix–vector path for one token and a tiled path for prefill | `tensor` T2, T3 | Every `Linear` |
 | 7 | **`rmsNorm` and `rope` written.** `layerNorm` still takes several launches | `tensor` T3 | 1 launch instead of 6 or more |
 | 8 | **Written.** `sdpa(q, k, v, opts)`: softmax inside, grouped heads, mask computed rather than stored | `tensor` T3 | `Attention` |
-| 9 | Ops that enqueue and return, with device errors reported at the next read | `tensor` T2, on std's `submit` | Decode speed (§2.2) |
+| 9 | **Written.** Ops that enqueue and return, with device errors reported at the next read | `tensor` T2, on std's `launch` futures | Decode speed (§2.2) |
 | 10 | Many dispatches per command buffer, pooled error records | std `rt/gpu` | Small models |
 | 11 | A buffer over mapped memory (`newBufferWithBytesNoCopy`) | std `gpu` | Load time on Apple Silicon; later |
 
@@ -417,19 +417,38 @@ the first vision model.
 | Phase | `nn` | Needs (§3) | Done when |
 | --- | --- | --- | --- |
 | **N0: loading** (written) | `WeightSource`, `WeightLoader`, `Weight` (dense), `RmsNorm`, `LayerNorm`, activations, `Linear` through a slow path | 1–3 | An MLP loaded from safetensors matches PyTorch on Metal and the CPU. *Done, against PyTorch 2.8.0* |
-| **N1: a transformer** (written) | `Embedding`, `RotaryEmbedding`, `Attention`, `KvCache`, `GatedMlp` | 4, 6–8 (dense) | Qwen3-0.6B from BF16 safetensors matches PyTorch's logits, and cached equals uncached. *Done for a 2-layer model of the same shape; the real one hasn't been tried* |
+| **N1: a transformer** (written) | `Embedding`, `RotaryEmbedding`, `Attention`, `KvCache`, `GatedMlp` | 4, 6–8 (dense) | Qwen3-0.6B from BF16 safetensors matches PyTorch's logits, and cached equals uncached. *Done, through `llm`: the furthest of the scores compared was 3e-5 from PyTorch's, and 24 greedy tokens were the same* |
 | **N2: quantized** | `Weight.Quantized`, GGUF names | 5, 6–7 (quantized) | Qwen3-0.6B from Q8_0 and Q4_K_M GGUF gives sensible text and logits within tolerance |
 | **N3: speed** | Fewer launches per layer, benchmarks | 9, 10 | Launch overhead is under 20% of decode time for an 8B model on the M1 |
 
 `llm` can write its first architecture after N1, without waiting for N2 or N3.
 
-**Speed today** (*measured* on battery, with made-up weights in the shape of
-Qwen3-0.6B in BF16): 0.5 to 0.9 seconds per token, and 23 seconds for a 512-token
-prompt. Each token takes 535 launches, and each launch waits for the GPU, so row 9 is
-the next gain for decoding. Prompts need row 6's tiled path.
+**Speed today** (*measured* on battery, with the real Qwen3-0.6B in BF16 through `llm`,
+on an M1's Metal). Each row adds to the one before:
 
-On the `tensor` side, row 9 and row 5 come next. `proposed_llm.md` §10 has the same
-order across all the packages.
+| `tensor` change | Writing, tokens/s | Reading 256 tokens, tokens/s |
+| --- | --- | --- |
+| At first | 1.7 | 6.5 (15 tokens) |
+| Launches that don't wait | 10.5 | 40 |
+| `linear` and `rmsNorm` shared by a group; `linear` in tiles for 4 rows or more | 21 | 110 |
+| Layouts passed by reference, result memory reused, `sdpa` shared by a group | 26 | 351 |
+| `sdpa` without arrays, 32-bit arithmetic in `rope` | 26 | 420–437 |
+
+The CPU fallback writes 4.5–5.9 and hasn't changed. The scores are at most 7e-5 from
+PyTorch's, and 24 greedy tokens are still the same.
+
+An earlier version of this section said that waiting for launches wasn't the main cost.
+It was: an empty launch takes 0.2 ms, but removing the waits alone made writing 6 times
+faster.
+
+The kernel shapes, and sending work without waiting, follow llama.cpp's Metal backend.
+What it does that `tensor` doesn't yet, with the most to gain first:
+
+- **Many dispatches per command buffer** (row 10). 535 launches of a trivial kernel still
+  take 20 ms when sent together, about half of the 38 ms a token takes. This needs std.
+- **Tiled `sdpa`.** It takes 7.4 of the roughly 21 ms per layer for 256 tokens, and grows
+  with the number of keys, so long prompts will need it.
+- **Half-precision tiles.** 25% faster, but they round `x`.
 
 ---
 

@@ -22,12 +22,13 @@ top of it.
 | **`safetensors`, `gguf`** | **Done** | Zero-copy readers, sharded and split checkpoints, writers |
 | **`regex`, `tokenizer`, `jinja`** | **Done** | BPE, Unigram and WordPiece from `tokenizer.json` or GGUF, streaming detokenization, `chat_template` rendering |
 | **`hf`, `http`, `json`, `serial`** | **Done** | Resumable, verified downloads into the shared `$HF_HUB_CACHE` |
-| **`tensor`** | **Phase T0, plus loading** | Contiguous tensors, broadcasting arithmetic, reductions, a basic `matmul`; also `cast`, `take`, `writeAt`, fallible allocation, `linear`, `rmsNorm`, `rope` and `sdpa`. Every op waits for the GPU |
+| **`tensor`** | **Phase T0, plus loading** | Contiguous tensors, broadcasting arithmetic, reductions, a basic `matmul`; also `cast`, `take`, `writeAt`, fallible allocation, `linear`, `rmsNorm`, `rope` and `sdpa`. Ops don't wait for the GPU |
 | **`nn`** | **Phases N0 and N1 written** (`proposed_nn.md`) | Loading, layers, attention and the KV cache, checked on a small model. Quantized weights wait on `tensor` |
+| **`llm`** | **First version written** | Runs Qwen3-0.6B from `BF16` GGUF, matching PyTorch: pinned names, `hf` downloads, chat templates, sampling, streaming, cache reuse. What differs from this design is in §6.1 |
 | **`ollm`** | **Proposed** (`proposed_ollm.md`) | Waits on `llm` |
 
-Everything that reads files and text is finished. What's missing is the part that
-computes: `tensor`'s fast kernels, then `nn`.
+Text comes out, at 26 tokens per second on an M1 (`proposed_nn.md` §8). What's
+missing is size: `tensor`'s quantized kernels, and more model families.
 
 ---
 
@@ -39,7 +40,7 @@ std/fs (mmap)  +  std/gpu (Metal, CUDA, HIP, CPU)      done
   ├── regex, jinja, safetensors, gguf                  done
   ├── tokenizer        on regex, gguf                  done
   │
-  └── tensor           T0 done; quantized and attention kernels, async launches to do
+  └── tensor           T0, attention and async launches done; quantized kernels to do
         │
         └── nn         layers, weight loading, KV cache (proposed_nn.md)
               │
@@ -53,7 +54,7 @@ std/fs (mmap)  +  std/gpu (Metal, CUDA, HIP, CPU)      done
 | # | Package | What `llm` needs from it | Why it isn't inside `llm` |
 | --- | --- | --- | --- |
 | 1 | **`tensor`** | The kernels and changes in `proposed_nn.md` §3: embedding lookup, quantized and dense `linear`, fused `rmsNorm` and `rope`, `sdpa`, in-place writes, and ops that don't wait for the GPU | Every GPU `kernel func` stays in one place, where Metal, CUDA, HIP and CPU tests already run together |
-| 2 | **`std/gpu`** | Launches that enqueue and return, then many dispatches per command buffer | A token takes 500–700 launches. Blocking ones cost 220–250 µs each on an M1, which caps an 8B model near 6 tokens/s (`proposed_nn.md` §2.2) |
+| 2 | **`std/gpu`** | Many dispatches per command buffer | A token takes 500–700 launches, and each still costs about 40 µs on an M1 (`proposed_nn.md` §2.2) |
 | 3 | **`nn`** | `WeightLoader`, `Linear` (dense or quantized), `Embedding`, `RmsNorm`, `RotaryEmbedding`, `Attention`, `GatedMlp`, `KvCache` | Vision, audio and embedding models share them |
 | 4 | **`grammar`** *(for `llm` 0.2)* | JSON Schema or GBNF → token masks, and `@derive(JsonSchema)`, for `generateObject<T>` and `ollm run --schema` | Compiling a grammar has nothing to do with the inference loop |
 
@@ -339,6 +340,24 @@ func main() -> llm.Result<()> {
 | `Engine`, `Sampler`, `Session` | Low-level prefill/decode/KV-cache API for `ollm serve` continuous batching |
 | `Error`, `ErrorKind` | `ModelNotFound`, `UnsupportedArchitecture`, `UnsupportedQuant`, `OutOfMemory`, `ContextLengthExceeded`, `InvalidTemplate`, `InvalidModel`, `Hub`, `Tensor`, `Gpu`, `Io` |
 
+### 6.1 What the first version does differently
+
+| Design | Built | Why |
+| --- | --- | --- |
+| `Registry.resolve`, `Registry.list` | `llm.resolve`, `llm.models()` | There's only one index, so a type adds nothing |
+| A bare family such as `qwen` picks a default size | The size is required; `qwen:0.6b` works | With one size listed, the default would change under people as more arrive |
+| `Quant`, with 4-bit files first | `@bf16`, the only format listed | `nn` can't run quantized weights yet, and the index lists only what runs |
+| `BF16` comes from safetensors | It comes from GGUF | One file holds the weights, settings, tokenizer and template. Safetensors folders come later |
+| `revision` may be `"main"` | Always a commit | A name means the same bytes every time |
+| Official repositories only | `unsloth/Qwen3-0.6B-GGUF` | Qwen's own GGUF repository has only `Q8_0` |
+| `generate(...).await` | `generateBlocking`; only `open` is also `async` | Each token's scores are read with a blocking read, so an `async` form would block its thread anyway. Add it with step 5 |
+| `Engine` | `Session`: `feedBlocking`, `feedAllBlocking`, `replaceBlocking`, `truncate` | One type covers prefill, decoding and cache reuse |
+| `StopReason.Eos` | `EndOfTurn`, plus `ContextFull` | A full context needs its own answer |
+
+Text in a message that spells a control token, such as `<|im_end|>`, counts as that
+token. Before `ollm` serves other people's text, message text should be encoded
+separately from the template's.
+
 ---
 
 ## 7. Hardware and GPU backends
@@ -372,11 +391,11 @@ llm/
 ├── README.md               Quick-start examples (gemma:1b, streaming chat)
 ├── vs.mod                  deps: tensor, nn, safetensors, gguf, tokenizer, jinja, hf, json, serial
 ├── llm.vs                  open, openWith, openBlocking, Model, ModelInfo
-├── registry.vs             Curated model-family index + alias/quant resolver (gemma:1b, qwen:8b, ...)
+├── registry.vs             Model index, and what a name, link or path means
 ├── chat.vs                 Message, Role, Chat (KV-cache reuse), Tool, ToolCall
 ├── generate.vs             GenerateOptions, Event, Response, Usage, StopReason, ResponseStream
 ├── sample.vs               Temperature, top-k, top-p, min-p, repeat penalty, seeded RNG
-├── engine.vs               Low-level Session / prefill / decodeStep for ollm serve
+├── session.vs              Tokens in, scores out, with the cache
 ├── error.vs                Error, ErrorKind
 ├── arch/
 │   ├── arch.vs             CausalLm trait; picks a family from config.json or GGUF metadata
@@ -449,13 +468,12 @@ Done: `std/fs` `mmap`, `safetensors`, `gguf`, `regex`, `tokenizer`, `jinja`, `hf
 | Step | Work | Unblocks |
 | --- | --- | --- |
 | 1 | **Written.** `tensor`: public op hooks, buffer access, fallible allocation, `cast`, `take`, in-place writes | `nn` N0 (loading) |
-| 2 | **Written**, not yet fast. `tensor`: dense `linear`, `rmsNorm`, `rope`, `sdpa` | `nn` N1 (a transformer) |
-| 3 | `llm`: `Registry`, `Message`, sampling and the Qwen3 architecture, on `BF16` safetensors | The first generated text |
+| 2 | **Written.** `tensor`: dense `linear`, `rmsNorm`, `rope`, `sdpa` | `nn` N1 (a transformer) |
+| 3 | **Written.** `llm`: the model index, chats, sampling and the Qwen3 architecture, on `BF16` GGUF | The first generated text |
 | 4 | `tensor`: `QTensor` and quantized `linear` for `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, then `Q5_K` | `nn` N2, GGUF models |
-| 5 | std and `tensor`: launches that don't wait, then batched dispatches | `nn` N3, usable speed |
+| 5 | **`tensor`'s part written:** launches that don't wait. Left: batched dispatches, in std | `nn` N3, usable speed |
 | 6 | **`llm` 0.1**: `Model`, `Chat`, streaming `Event`s (`Text`, `Thinking`), Llama, Qwen, Gemma and Phi, auto-fetch through `hf` | `ollm` |
 | 7 | **`ollm` 0.1**: `pull`, `run`, `ls`, `show`, `gpu`, `serve` | |
 | 8 | **`llm` 0.2**: tool calling, `grammar` and `generateObject<T>`, paged KV cache and continuous batching, mixture-of-experts models, DeepSeek, images | |
 
-`Registry`, `Message` and sampling need no GPU work, so they can start at any time.
-Step 5 can run alongside steps 2–4.
+Steps 4 and 5 can run side by side: one is in `tensor`, the other in std.
